@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""按日期生成光伏支路 5 分钟汇总，或按查询A 导出支路明细 CSV（不再更新 string_cv）。
+"""按日期生成光伏支路 5 分钟汇总，或按查询A/查询B 导出 CSV（不再更新 string_cv）。
 
 链路（幂等，可重复执行）：
   1) pv_string_branch_5min 当日分区兜底（pv_string_branch_5min_ensure_partition）
@@ -11,10 +11,25 @@
   - 支路均值 |i_avg| > 1（不设上限）、单桶有效采样 >= 3
   - 剔除 pv_inverter_branch_abnormal 已标记的逆变器+支路
 
+查询A（--export-csv）：支路 × 5 分钟快照明细，可用 --start/--end 缩小区间。
+查询B（--export-b-csv）：与查询A 同粒度（一行 = 一个 5 分钟快照 × 支路），固定 4 个窗口。
+  列 = 时间戳（5 分钟快照）+ 查询A 的电流/偏差率列 + 下列指标：
+  偏差率变化速率 = (所属 1 小时窗口末快照 dev_pct − 首快照 dev_pct) / 实际间隔分钟数 × 60（%/h），
+    窗口内有效快照少于 3 个时为空（同一窗口内各行同值）；
+  20分钟相对极差 = 本行所在 20 分钟块 (块内支路电流 max−min) / 块内组均值 × 100；
+  报警类型 ①~⑤（可多条并存，如 ①⑤），报警值按 ①→⑤ 顺序用 | 拼接：
+    ① 10%≤本行偏差率<100% 或 ≤-5%    ② 所属小时窗口速率=0 且 dev 最大=最小（死值）
+    ③ 本行 20 分钟相对极差≥20%       ④ 本行偏差率≥100%
+    ⑤ -5%<本行偏差率<0 或 5%<本行偏差率<10%
+  low_current 快照保留（偏差率/极差为空），不参与偏差异常判定。
+
 用法：
   python pv_string_cv_refresh.py 2026-11-12                 # 生成当日 5 分钟汇总
-  python pv_string_cv_refresh.py 2026-11-12 --export-csv     # 按 SQL §3 查询A 导出支路明细 CSV，不改库
+  python pv_string_cv_refresh.py 2026-11-12 --export-csv     # 查询A 明细 -> pv_queryA_20261112.csv，不改库
   python pv_string_cv_refresh.py 2026-11-12 --export-csv --start 10 --end 11   # 只导出 10:00-11:00
+  python pv_string_cv_refresh.py 2026-11-12 --export-b-csv   # 查询B 汇总 -> pv_queryB_20261112.csv，不改库
+  python pv_string_cv_refresh.py 2026-11-12 --export-b-csv "D:/data/b.csv"     # 指定输出路径
+  注：--export-csv 与 --export-b-csv 互斥；导出 CSV 均为 UTF-8 BOM，Excel 可直接打开。
 """
 import argparse
 import codecs
@@ -117,7 +132,7 @@ def refresh_5min(cur, day):
 
 
 def build_query_a_detail_sql(day, start=None, end=None):
-    """pv_string_branch.sql §3 查询A：支路 × 5 分钟快照明细（含 20 分钟块指标）。
+    """pv_string_branch.sql §3 查询A：支路 × 5 分钟快照明细。
 
     start/end 为空时用 4 个采集窗口；否则用 [start, end) 单区间。
     """
@@ -178,8 +193,6 @@ def build_query_a_detail_sql(day, start=None, end=None):
             d.i_min,
             d.i_max,
             d.snap_flag,
-            to_timestamp(floor(extract(epoch FROM b.snap) / 1200) * 1200) AS block_20m,
-            extract(hour FROM b.snap AT TIME ZONE 'Asia/Shanghai')          AS hh,
             CASE WHEN d.snap_flag IS NULL
                  THEN (b.i - d.i_mean) / d.i_mean * 100 END AS dev_pct,
             CASE WHEN d.snap_flag IS NULL
@@ -188,71 +201,6 @@ def build_query_a_detail_sql(day, start=None, end=None):
                  THEN (d.i_max - d.i_min) / d.i_mean * 100 END AS range_pct
         FROM br b
         JOIN ds d USING (device_id, snap)
-    ),
-    bok AS (
-        SELECT * FROM bs
-        WHERE snap_flag IS NULL AND dev_pct IS NOT NULL
-    ),
-    bb_win AS (
-        SELECT
-            device_id, point_code, block_20m, snap, i, i_mean, dev_pct,
-            first_value(dev_pct) OVER w AS dev_first,
-            last_value(dev_pct)  OVER w AS dev_last,
-            count(dev_pct)       OVER w AS dev_cnt
-        FROM bok
-        WINDOW w AS (
-            PARTITION BY device_id, point_code, block_20m
-            ORDER BY snap
-            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-        )
-    ),
-    bb AS (
-        SELECT
-            device_id,
-            point_code,
-            block_20m,
-            max(dev_first) AS dev_first,
-            max(dev_last)  AS dev_last,
-            max(dev_cnt)   AS dev_cnt,
-            min(snap)      AS block_start,
-            max(snap)      AS block_end,
-            extract(hour FROM block_20m AT TIME ZONE 'Asia/Shanghai') AS hh,
-            CASE WHEN max(dev_cnt) >= 2 THEN max(dev_last) - max(dev_first) END AS chg_20m,
-            CASE WHEN max(dev_cnt) >= 2 THEN (max(dev_last) - max(dev_first)) / 15 END AS rate_pm
-        FROM bb_win
-        GROUP BY device_id, point_code, block_20m
-    ),
-    dblk AS (
-        SELECT
-            device_id,
-            point_code,
-            block_20m,
-            max(i)               AS blk_i_max,
-            min(i)               AS blk_i_min,
-            count(DISTINCT snap) AS blk_snap_cnt
-        FROM bok
-        GROUP BY device_id, point_code, block_20m
-    ),
-    dblk_mean AS (
-        SELECT
-            d.device_id,
-            d.point_code,
-            d.block_20m,
-            d.blk_i_max,
-            d.blk_i_min,
-            d.blk_snap_cnt,
-            avg(s.i_mean) AS blk_mean_i
-        FROM dblk d
-        JOIN (SELECT DISTINCT device_id, snap, block_20m, i_mean FROM bok) s
-          ON s.device_id = d.device_id AND s.block_20m = d.block_20m
-        GROUP BY 1, 2, 3, 4, 5, 6
-    ),
-    dblk_dev AS (
-        SELECT
-            *,
-            CASE WHEN blk_snap_cnt >= 2 AND abs(blk_mean_i) >= 0.5
-                 THEN (blk_i_max - blk_i_min) / blk_mean_i * 100 END AS range20_pct
-        FROM dblk_mean
     ),
     st AS (
         SELECT station_id, station_name, region_company_name
@@ -276,26 +224,13 @@ def build_query_a_detail_sql(day, start=None, end=None):
         st.station_name                                                 AS "场站",
         si.inverter_name                                                AS "组串编号",
         bs.device_id                                                    AS "逆变器ID",
-        substring(bs.point_code FROM 'STRING_BRANCH([0-9]+)_A')::int    AS "支路编号",
-        bs.point_code                                                   AS "支路点位",
+        bs.point_code                                                   AS "支路编号",
         round(bs.i::numeric, 3)                                         AS "支路电流",
         round(bs.i_mean::numeric, 3)                                    AS "组串平均电流",
         round(bs.dev_pct::numeric, 2)                                   AS "单支路当前偏差率(%)",
         round(bs.cv_pct::numeric, 2)                                    AS "组串整体偏差率(%)",
-        round(bs.range_pct::numeric, 2)                                 AS "组串电流相对极差(%)",
-        bb.block_20m AT TIME ZONE 'Asia/Shanghai'                       AS "20分钟块起始",
-        round(bb.chg_20m::numeric, 2)                                   AS "20分钟偏差变化(pp)",
-        round(bb.rate_pm::numeric, 3)                                   AS "偏差率变化速率(%/m)",
-        round(dd.range20_pct::numeric, 2)                               AS "20分钟相对极差(%)"
+        round(bs.range_pct::numeric, 2)                                 AS "组串电流相对极差(%)"
     FROM bs
-    LEFT JOIN bb
-           ON bb.device_id = bs.device_id
-          AND bb.point_code = bs.point_code
-          AND bb.block_20m = bs.block_20m
-    LEFT JOIN dblk_dev dd
-           ON dd.device_id = bs.device_id
-          AND dd.point_code = bs.point_code
-          AND dd.block_20m = bs.block_20m
     LEFT JOIN si ON si.dev_key = bs.device_id
     LEFT JOIN st ON st.station_id = si.station_id
     ORDER BY
@@ -319,19 +254,285 @@ def export_query_a_csv(cur, day, path, start=None, end=None):
         return sum(1 for _ in f) - 1
 
 
+def build_query_b_detail_sql(day):
+    """查询B：与查询A 同粒度的支路快照明细，附带 1 小时级/20 分钟级指标与报警。
+
+    口径：
+      - 行粒度与查询A 完全一致：一行 = 一个 5 分钟快照 × 支路（含 low_current 行）
+      - 列 = 时间段（1 小时窗口标签）+ 查询A 的电流/偏差率列 + 速率/20分钟极差/报警
+      - 偏差率变化速率 = (所属小时窗口末快照 dev_pct − 首快照 dev_pct) / 实际间隔分钟 × 60，%/h；
+        窗口内有效快照少于 3 个时为空（同一窗口内各行同值）
+      - 20分钟相对极差 = 本行所在 20 分钟块 (块内支路电流 max−min) / 块内组均值 × 100
+      - 报警（可并存，类型拼接 ①⑤，报警值按 ①→⑤ 用 | 拼接）：
+          ① 绝对值：10% <= 本行 dev_pct < 100%，或 <= -5%          报警值 = 本行 dev_pct
+          ② 死值：所属小时窗口速率为 0 且窗口内 dev 最大 = 最小     报警值 = 窗口末值 dev_pct
+          ③ 突变：本行所在 20 分钟块相对极差 >= 20%                报警值 = 该相对极差
+          ④ 超限：本行 dev_pct >= 100%                             报警值 = 本行 dev_pct
+          ⑤ 轻度：-5% < 本行 dev_pct < 0，或 5% < 本行 dev_pct < 10  报警值 = 本行 dev_pct
+    """
+    bucket_filter = (f"bucket >= {ts(day, DAY_START)}\n"
+                     f"  AND bucket <  {ts(day, DAY_END)}\n"
+                     f"  AND ({window_clause(day, 'bucket')})")
+    return f"""
+    WITH ex AS (
+        SELECT DISTINCT
+            upper(inverter_id)                                                    AS dev_key,
+            'STRING_BRANCH' || substring(branch_name FROM '支路([0-9]+)') || '_A' AS point_code
+        FROM pv_inverter_branch_abnormal
+        WHERE branch_name ~ '支路[0-9]+'
+    ),
+    br AS (
+        SELECT
+            device_id,
+            point_code,
+            bucket      AS snap,
+            i_avg       AS i,
+            sample_cnt  AS n,
+            zero_cnt
+        FROM pv_string_branch_5min b
+        WHERE {bucket_filter}
+          AND i_avg IS NOT NULL
+          AND abs(i_avg) > 1
+          AND sample_cnt >= 3
+          AND NOT EXISTS (
+                SELECT 1 FROM ex
+                WHERE ex.dev_key = b.device_id AND ex.point_code = b.point_code
+          )
+    ),
+    ds AS (
+        SELECT
+            device_id,
+            snap,
+            avg(i)         AS i_mean,
+            stddev_samp(i) AS i_std,
+            count(*)       AS branch_cnt,
+            min(i)         AS i_min,
+            max(i)         AS i_max,
+            CASE WHEN count(*) >= 2 AND abs(avg(i)) >= 0.5
+                 THEN NULL ELSE 'low_current' END AS snap_flag
+        FROM br
+        GROUP BY device_id, snap
+    ),
+    bs AS (
+        SELECT
+            b.device_id,
+            b.point_code,
+            b.snap,
+            b.i,
+            d.i_mean,
+            b.zero_cnt,
+            d.snap_flag,
+            CASE WHEN d.snap_flag IS NULL
+                 THEN (b.i - d.i_mean) / d.i_mean * 100 END AS dev_pct,
+            CASE WHEN d.snap_flag IS NULL
+                 THEN d.i_std / d.i_mean * 100 END          AS cv_pct,
+            CASE WHEN d.snap_flag IS NULL
+                 THEN (d.i_max - d.i_min) / d.i_mean * 100 END AS range_pct
+        FROM br b
+        JOIN ds d USING (device_id, snap)
+    ),
+    st AS (
+        SELECT station_id, station_name, region_company_name
+        FROM pv_station_info
+        WHERE constituent_name = '国电电力'
+        GROUP BY station_id, station_name, region_company_name
+    ),
+    si AS (
+        SELECT DISTINCT ON (upper(inverter_id))
+               upper(inverter_id) AS dev_key,
+               station_id,
+               inverter_name
+        FROM pv_station_invert
+        WHERE inverter_id IS NOT NULL
+          AND inverter_id <> ''
+        ORDER BY upper(inverter_id), station_id, inverter_name
+    ),
+    base AS (
+        SELECT
+            CASE extract(hour FROM b.snap AT TIME ZONE 'Asia/Shanghai')
+                WHEN 10 THEN '{day} 10-11'
+                WHEN 12 THEN '{day} 12-13'
+                WHEN 14 THEN '{day} 14-15'
+                WHEN 15 THEN '{day} 15-16'
+            END AS period,
+            st.region_company_name AS company,
+            st.station_name        AS station,
+            si.inverter_name       AS inverter_name,
+            b.device_id,
+            b.point_code,
+            b.snap,
+            b.dev_pct,
+            b.cv_pct,
+            b.range_pct,
+            b.i,
+            b.i_mean,
+            to_timestamp(floor(extract(epoch FROM b.snap) / 1200) * 1200) AS block_20m
+        FROM bs b
+        JOIN si ON si.dev_key = b.device_id
+        JOIN st ON st.station_id = si.station_id
+    ),
+    hw AS (
+        SELECT *,
+            first_value(dev_pct) OVER w AS dev_pct_first,
+            last_value(dev_pct)  OVER w AS dev_pct_last,
+            first_value(snap)    OVER w AS snap_first,
+            last_value(snap)     OVER w AS snap_last,
+            min(dev_pct)         OVER w AS dev_min,
+            max(dev_pct)         OVER w AS dev_max,
+            count(dev_pct)       OVER w AS dev_cnt
+        FROM base
+        WHERE dev_pct IS NOT NULL
+        WINDOW w AS (
+            PARTITION BY period, device_id, point_code
+            ORDER BY snap
+            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        )
+    ),
+    hr AS (
+        SELECT
+            period, device_id, point_code,
+            max(dev_pct_last)                                        AS dev_last,
+            max(dev_max)                                             AS dev_max,
+            max(dev_min)                                             AS dev_min,
+            max(dev_cnt)                                             AS dev_cnt,
+            max(dev_pct_last) - max(dev_pct_first)                   AS dev_delta,
+            extract(epoch FROM max(snap_last) - min(snap_first)) / 60 AS span_min
+        FROM hw
+        GROUP BY 1, 2, 3
+    ),
+    blk AS (
+        SELECT
+            period, device_id, point_code, block_20m,
+            max(i) AS blk_i_max,
+            min(i) AS blk_i_min,
+            count(DISTINCT snap) AS snap_cnt
+        FROM base
+        WHERE dev_pct IS NOT NULL
+        GROUP BY 1, 2, 3, 4
+    ),
+    blk_mean AS (
+        SELECT period, device_id, block_20m, avg(i_mean) AS blk_mean_i
+        FROM (
+            SELECT DISTINCT period, device_id, snap, i_mean, block_20m
+            FROM base
+            WHERE dev_pct IS NOT NULL
+        ) s
+        GROUP BY 1, 2, 3
+    ),
+    blkdev AS (
+        SELECT
+            b.period, b.device_id, b.point_code, b.block_20m,
+            CASE WHEN b.snap_cnt >= 2 AND abs(m.blk_mean_i) >= 0.5
+                 THEN (b.blk_i_max - b.blk_i_min) / m.blk_mean_i * 100 END AS range20_pct
+        FROM blk b
+        JOIN blk_mean m USING (period, device_id, block_20m)
+    ),
+    al AS (
+        SELECT
+            s.period,
+            s.company,
+            s.station,
+            s.inverter_name,
+            s.device_id,
+            s.point_code,
+            s.snap,
+            s.i,
+            s.i_mean,
+            s.dev_pct,
+            s.cv_pct,
+            h.dev_last                                             AS hour_dev_last,
+            CASE WHEN h.span_min > 0 AND h.dev_cnt >= 3
+                 THEN round((h.dev_delta / h.span_min * 60)::numeric, 1) END AS rate_h,
+            round(d.range20_pct::numeric, 2)                       AS range20,
+            COALESCE((s.dev_pct >= 10 AND s.dev_pct < 100) OR s.dev_pct <= -5, false) AS a1,
+            COALESCE(h.span_min > 0 AND h.dev_delta = 0
+                     AND h.dev_max = h.dev_min AND h.dev_cnt >= 2, false)        AS a2,
+            COALESCE(d.range20_pct >= 20, false)                                AS a3,
+            COALESCE(s.dev_pct >= 100, false)                                   AS a4,
+            COALESCE((s.dev_pct > -5 AND s.dev_pct < 0)
+                     OR (s.dev_pct > 5 AND s.dev_pct < 10), false)              AS a5
+        FROM base s
+        LEFT JOIN hr h
+               ON h.period = s.period
+              AND h.device_id = s.device_id
+              AND h.point_code = s.point_code
+        LEFT JOIN blkdev d
+               ON d.period = s.period
+              AND d.device_id = s.device_id
+              AND d.point_code = s.point_code
+              AND d.block_20m = s.block_20m
+    )
+    SELECT
+        al.snap AT TIME ZONE 'Asia/Shanghai'                AS "时间戳",
+        al.company                                          AS "公司",
+        al.station                                          AS "场站",
+        al.inverter_name                                    AS "组串编号",
+        al.device_id                                        AS "逆变器ID",
+        al.point_code                                       AS "支路编号",
+        round(al.i::numeric, 3)                             AS "支路电流",
+        round(al.i_mean::numeric, 3)                        AS "组串平均电流",
+        round(al.dev_pct::numeric, 2)                       AS "单支路当前偏差率(%)",
+        round(al.cv_pct::numeric, 2)                        AS "整体偏差率(%)",
+        al.rate_h                                           AS "偏差率变化速率(%/h)",
+        al.range20                                          AS "20分钟相对极差(%)",
+        NULLIF(concat_ws('|',
+            CASE WHEN al.a1 THEN '①绝对值报警' END,
+            CASE WHEN al.a2 THEN '②死值校验' END,
+            CASE WHEN al.a3 THEN '③突变报警' END,
+            CASE WHEN al.a4 THEN '④超限异常' END,
+            CASE WHEN al.a5 THEN '⑤轻度异常' END), '')      AS "报警类型",
+        concat_ws('|',
+            CASE WHEN al.a1 THEN round(al.dev_pct::numeric, 2)::text END,
+            CASE WHEN al.a2 THEN round(al.hour_dev_last::numeric, 2)::text END,
+            CASE WHEN al.a3 THEN al.range20::text END,
+            CASE WHEN al.a4 THEN round(al.dev_pct::numeric, 2)::text END,
+            CASE WHEN al.a5 THEN round(al.dev_pct::numeric, 2)::text END) AS "报警值"
+    FROM al
+    ORDER BY
+        CASE al.period
+            WHEN '{day} 10-11' THEN 1
+            WHEN '{day} 12-13' THEN 2
+            WHEN '{day} 14-15' THEN 3
+            WHEN '{day} 15-16' THEN 4
+        END,
+        al.company,
+        al.station,
+        al.inverter_name,
+        al.device_id,
+        al.snap,
+        substring(al.point_code FROM 'STRING_BRANCH([0-9]+)_A')::int
+    """
+
+
+def export_query_b_csv(cur, day, path):
+    """按查询B 导出 CSV（UTF-8 BOM），返回数据行数。"""
+    with open(path, 'wb') as f:
+        f.write(codecs.BOM_UTF8)
+        cur.copy_expert(
+            'COPY (' + build_query_b_detail_sql(day) + ') '
+            "TO STDOUT WITH (FORMAT csv, HEADER true)", f)
+    with open(path, 'rb') as f:
+        return sum(1 for _ in f) - 1
+
+
 def main():
-    ap = argparse.ArgumentParser(description='按日期生成 5 分钟汇总，或按查询A 导出支路明细 CSV')
+    ap = argparse.ArgumentParser(description='按日期生成 5 分钟汇总，或按查询A/B 导出 CSV')
     ap.add_argument('day', help='日期，例如 2026-11-12')
     ap.add_argument('--export-csv', nargs='?', const='', default=None,
                     help='按 pv_string_branch.sql §3 查询A 导出支路明细 CSV（可指定路径），'
                          '默认 pv_queryA_<日期>.csv；导出后直接退出，不改库')
+    ap.add_argument('--export-b-csv', nargs='?', const='', default=None,
+                    help='按查询B 导出 4 个 1 小时窗口支路汇总 CSV（可指定路径），'
+                         '默认 pv_queryB_<日期>.csv；导出后直接退出，不改库')
     ap.add_argument('--start', default=None,
                     help='导出起始时间（左闭），如 10 或 10:30；默认沿用 4 个采集窗口')
     ap.add_argument('--end', default=None,
                     help='导出结束时间（右开），如 11 或 11:30；需与 --start 同时给')
     args = ap.parse_args()
 
-    if args.export_csv is None and (args.start or args.end):
+    if args.export_csv is not None and args.export_b_csv is not None:
+        ap.error('--export-csv 与 --export-b-csv 不能同时使用')
+    if args.export_csv is None and args.export_b_csv is None and (args.start or args.end):
         ap.error('--start/--end 只能与 --export-csv 一起使用')
 
     start = end = None
@@ -354,6 +555,15 @@ def main():
 
     t_all = time.time()
     try:
+        if args.export_b_csv is not None:
+            default_name = f'pv_queryB_{day.replace("-", "")}.csv'
+            out = os.path.abspath(args.export_b_csv or os.path.join(BASE_DIR, default_name))
+            print(f'导出查询B 汇总 {day} [4个1小时窗口] -> {out}', flush=True)
+            n = export_query_b_csv(cur, day, out)
+            conn.rollback()
+            print(f'已导出 {n} 行，用时 {time.time() - t_all:.1f}s', flush=True)
+            return
+
         if args.export_csv is not None:
             default_name = f'pv_queryA_{day.replace("-", "")}.csv'
             if start:
