@@ -56,7 +56,8 @@ int pg_get_alarms_page(int page, int page_size,
                        unsigned long long *total_out, struct ds_alarm *rows,
                        int max_rows, const char *point_code,
                        const char *rule_code, const char *event,
-                       const char *alarm_type, const char *keyword);
+                       const char *alarm_type, const char *keyword,
+                       const char *date);
 int pg_get_recent_alarms(struct ds_alarm *rows, int max_rows);
 int pg_get_alarms_range(const char *start, const char *end,
                         struct ds_alarm *rows, int max_rows);
@@ -86,10 +87,12 @@ int ds_get_alarms_page(int page, int page_size,
                        unsigned long long *total_out, struct ds_alarm *rows,
                        int max_rows, const char *point_code,
                        const char *rule_code, const char *event,
-                       const char *alarm_type, const char *keyword) {
+                       const char *alarm_type, const char *keyword,
+                       const char *date) {
 #if defined(PG_MODE)
   return pg_get_alarms_page(page, page_size, total_out, rows, max_rows,
-                            point_code, rule_code, event, alarm_type, keyword);
+                            point_code, rule_code, event, alarm_type, keyword,
+                            date);
 #else
   (void) page;
   (void) page_size;
@@ -100,6 +103,7 @@ int ds_get_alarms_page(int page, int page_size,
   (void) event;
   (void) alarm_type;
   (void) keyword;
+  (void) date;
   if (total_out != NULL) *total_out = 0;
   return -1;
 #endif

@@ -1005,6 +1005,8 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
   const [selId, setSelId] = useState(null);
   // 关键字搜索（场站/设备名称/设备ID），与视频设备页搜索语义一致
   const [searchKw, setSearchKw] = useState('');
+  // 单日过滤（YYYY-MM-DD，本地日期）；空串 = 不过滤
+  const [dateFilter, setDateFilter] = useState('');
   const typeDdRef = useRef(null);
   // 点击下拉框以外的区域自动收起
   useEffect(() => {
@@ -1050,8 +1052,9 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
     prev.includes(t) ? prev.filter(x => x !== t) : [...prev, t]);
   // 关键字搜索：场站 / 设备名称 / 设备ID 任一包含即命中（与服务端 LIKE 语义一致）
   const kw = searchKw.trim();
-  const filterActive = pointFilter !== '' || eventFilter !== '' || alarmTypeActive || kw !== '';
+  const filterActive = pointFilter !== '' || eventFilter !== '' || alarmTypeActive || kw !== '' || dateFilter !== '';
   const matchFilters = a =>
+    (!dateFilter || (a.ts && a.ts.slice(0, 10) === dateFilter)) &&
     (!pointFilter || (pointFilter === WINDING_POINT_KEY
       ? WINDING_POINTS.includes(a.point_code)
       : a.point_code === pointFilter)) &&
@@ -1070,6 +1073,7 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
       q.push(`alarm_type=${encodeURIComponent(alarmTypeFilter.length ? alarmTypeFilter.join(',') : ALARM_TYPE_NONE)}`);
     }
     if (kw) q.push(`keyword=${encodeURIComponent(kw)}`);
+    if (dateFilter) q.push(`date=${encodeURIComponent(dateFilter)}`);
     return q.length ? '&' + q.join('&') : '';
   };
 
@@ -1153,7 +1157,7 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
     seenMaxIdRef.current = latestIdRef.current;
     setFilteredRx(0);
     setSelId(null);          // 过滤条件变化：清空图表选中行
-  }, [pointFilter, eventFilter, alarmTypeKey, searchKw]);
+  }, [pointFilter, eventFilter, alarmTypeKey, searchKw, dateFilter]);
   // 翻页后选中行不再属于当前视图，清空选择（仪表盘回到最新一条）
   useEffect(() => { setSelId(null); }, [page]);
 
@@ -1173,7 +1177,7 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
     }
     seenMaxIdRef.current = maxId;
     if (add > 0) setFilteredRx(c => c + add);
-  }, [items, pointFilter, eventFilter, alarmTypeKey, searchKw]);
+  }, [items, pointFilter, eventFilter, alarmTypeKey, searchKw, dateFilter]);
 
   // 过滤状态下第 1 页保持实时：有新匹配行时重取第 1 页。
   // 这里必须用「节流」而不是防抖：持续插入告警时防抖计时器会被不断重置，
@@ -1187,7 +1191,7 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
       lastHistFetchRef.current = Date.now();
       setHistTick(x => x + 1);
     }, wait);
-  }, [filteredRx, filterActive, page, pointFilter, eventFilter, alarmTypeKey, searchKw]);
+  }, [filteredRx, filterActive, page, pointFilter, eventFilter, alarmTypeKey, searchKw, dateFilter]);
   // 组件卸载时清理尚未触发的重取计时器
   useEffect(() => () => {
     if (histTickTimerRef.current !== null) {
@@ -1202,7 +1206,7 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
       .then(r => (r.ok ? r.json() : null))
       .then(r => { if (r && typeof r.total === 'number') { baseRxRef.current = rxRef.current; setTotal(r.total); } })
       .catch(() => {});
-  }, [wsOk, pointFilter, eventFilter, alarmTypeKey, searchKw]);
+  }, [wsOk, pointFilter, eventFilter, alarmTypeKey, searchKw, dateFilter]);
 
   // 第 1 页且无过滤时用 WS 内存列表（实时）；有过滤或第 2 页起向服务端按 id 倒序取历史
   useEffect(() => {
@@ -1236,7 +1240,7 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
         setHistLoading(false);
       });
     return () => { cancelled = true; };
-  }, [page, filterActive, pointFilter, eventFilter, alarmTypeKey, searchKw, histTick]);
+  }, [page, filterActive, pointFilter, eventFilter, alarmTypeKey, searchKw, dateFilter, histTick]);
 
   // 自动滚动：第 1 页有新数据（实时前插 / 过滤后台重取）时把滚动条拉回顶部
   useEffect(() => {
@@ -1355,6 +1359,10 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
       <input class="alarm-filter-select alarm-search-input" type="text"
              placeholder="场站 / 设备" title="按场站、设备名称或设备ID模糊搜索"
              value=${searchKw} oninput=${e => setSearchKw(e.target.value)} />
+      <span class="alarm-filter-label">日期</span>
+      <input type="date" class="alarm-export-date" value=${dateFilter}
+             onchange=${e => setDateFilter(e.target.value)}
+             title="只看所选日期（本地日期）的告警；留空显示全部" />
       ${alarmEventAll && html`
       <span class="alarm-filter-label">事件</span>
       <select class="alarm-filter-select" value=${eventFilter}
@@ -1364,7 +1372,7 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
         ${ALARM_EVENT_OPTIONS.map(ev => html`<option key=${ev} value=${ev}>${ev}</option>`)}
       </select>`}
       ${filterActive && html`<button type="button" class="alarm-filter-clear"
-        onclick=${() => { setPointFilter(''); setEventFilter(''); setAlarmTypeFilter(ALARM_TYPE_OPTIONS); setSearchKw(''); }}>清除筛选<//>`}
+        onclick=${() => { setPointFilter(''); setEventFilter(''); setAlarmTypeFilter(ALARM_TYPE_OPTIONS); setSearchKw(''); setDateFilter(''); }}>清除筛选<//>`}
       ${filterActive && html`<span class="alarm-filter-hint">当前为过滤模式，分页数据全部由服务端按条件查询<//>`}
       <span class="alarm-export-group">
         ${exportMode === 'day' ? html`

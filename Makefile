@@ -7,12 +7,6 @@ SOURCES = main.c mongoose.c net.c data_source.c   # Source code files
 # with "TLS is not enabled". Define it explicitly here.
 CFLAGS = -W -Wall -Wextra -g3 -ggdb -O3 -fno-omit-frame-pointer -I. -DMG_TLS=MG_TLS_BUILTIN -DMG_SOCK_LISTEN_BACKLOG_SIZE=1024 -DMG_IO_SIZE=65536    # Build options
 
-# RSA CRT optimisation in mongoose's built-in TLS has a bug that causes
-# "CRT signing failed" during the TLS 1.2 handshake with self-signed RSA
-# certs on Windows. Disable it to fall back to standard modular exponentiation.
-# (only affects RSA certs; EC certs bypass this code path entirely)
-CFLAGS += -DMG_TLS_RSA_USE_CRT=0
-
 # Custom log format: human-readable timestamp instead of hex milliseconds
 CFLAGS += -DMG_ENABLE_CUSTOM_LOG=1
 
@@ -125,7 +119,6 @@ else
 endif
 
 all: $(PROG)
-	$(RUN) $(PROG) $(ARGS)
 
 # Compile sqlite3.c separately: suppress unused-parameter warnings in third-party code
 sqlite3.o: sqlite3.c

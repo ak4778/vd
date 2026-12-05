@@ -1366,6 +1366,7 @@ struct alarm_page_work {
   char event[16];       // 可选精确过滤；空串 = 不过滤（ALARM / RECOVER）
   char alarm_type[160]; // 可选多值过滤（逗号分隔 01/02/03）；空串 = 不过滤
   char keyword[128];    // 可选模糊搜索（场站/设备名称/设备ID）；空串 = 不过滤
+  char date[11];        // 可选单日过滤 'YYYY-MM-DD'；空串 = 不过滤
   int n;                    // worker 填：行数，<0 查询失败
   unsigned long long total; // worker 填：匹配总数
   struct ds_alarm rows[ALARM_PAGE_MAX];
@@ -1381,7 +1382,8 @@ static void alarm_page_thread(void *param) {
                              w->rule_code[0] ? w->rule_code : NULL,
                              w->event[0] ? w->event : NULL,
                              w->alarm_type[0] ? w->alarm_type : NULL,
-                             w->keyword[0] ? w->keyword : NULL);
+                             w->keyword[0] ? w->keyword : NULL,
+                             w->date[0] ? w->date : NULL);
   w->n = n;
   w->total = total;
 
@@ -1425,6 +1427,9 @@ static int parse_positive_int(const char *s, long max, int *out) {
   *out = (int) v;
   return 1;
 }
+
+// parse_ts_param 定义在本文件靠后位置，分页接口需要复用它校验 date 参数。
+static int parse_ts_param(const char *s, int is_end, char *out, size_t cap);
 
 static void handle_alarms_get(struct mg_connection *c,
                               struct mg_http_message *hm) {
@@ -1480,6 +1485,20 @@ static void handle_alarms_get(struct mg_connection *c,
                   sizeof(w->alarm_type));
   mg_http_get_var(&hm->query, "keyword", w->keyword,
                   sizeof(w->keyword));
+  // 可选单日过滤：严格校验 YYYY-MM-DD（含月份天数/闰年），只保留日期部分
+  char date_buf[24] = "";
+  mg_http_get_var(&hm->query, "date", date_buf, sizeof(date_buf));
+  if (date_buf[0] != '\0') {
+    char norm[24];
+    if (!parse_ts_param(date_buf, 0, norm, sizeof(norm))) {
+      free(w);
+      mg_http_reply(c, 400, s_json_header,
+                    "{\"error\":\"Invalid parameter: date must be YYYY-MM-DD\"}");
+      return;
+    }
+    memcpy(w->date, norm, 10);
+    w->date[10] = '\0';
+  }
   start_thread(alarm_page_thread, w);
 }
 

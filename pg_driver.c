@@ -508,7 +508,7 @@ fail:
 }
 
 // ---- 告警事件流水增量查询（wind_alarm，告警 WS 推送专用） ----
-// 表由 monitor_fj_state.py 建表并写入，本模块只读。
+// 表由 wind_alarm.py 建表并写入，本模块只读。
 static int s_alarm_table_ok = -1;  // -1 未探测 / 0 表不存在 / 1 表存在
 
 // 告警事件范围开关：1=同时取 ALARM 和 RECOVER，0=仅取 ALARM。
@@ -526,7 +526,7 @@ int pg_alarm_supported(void) {
     return 0;
   }
   if (s_alarm_table_ok < 0) {
-    // 一次性探测表是否存在（monitor_fj_state.py 未启动时表尚未建）
+    // 一次性探测表是否存在（wind_alarm.py 未启动时表尚未建）
     PGresult *res =
         PQexec(s_conn, "SELECT 1 FROM to_regclass('public.wind_alarm')");
     s_alarm_table_ok =
@@ -658,7 +658,7 @@ int pg_get_alarms_page(int page, int page_size, unsigned long long *total_out,
                        struct ds_alarm *rows, int max_rows,
                        const char *point_code, const char *rule_code,
                        const char *event, const char *alarm_type,
-                       const char *keyword) {
+                       const char *keyword, const char *date) {
   if (total_out != NULL) *total_out = 0;
   if (s_conn == NULL || rows == NULL || max_rows <= 0 ||
       page < 1 || page_size < 1) {
@@ -695,6 +695,9 @@ int pg_get_alarms_page(int page, int page_size, unsigned long long *total_out,
   const int use_keyword = (keyword != NULL && keyword[0] != '\0');
   char like_pattern[256] = "";
   if (use_keyword) snprintf(like_pattern, sizeof(like_pattern), "%%%s%%", keyword);
+  // 单日过滤：date 为 'YYYY-MM-DD'（net.c 已做严格校验）。用半开区间
+  // [date 00:00, date+1 00:00) 覆盖整天，避免 23:59:59 边界漏行。
+  const int use_date = (date != NULL && date[0] != '\0');
   // point_code 支持逗号分隔多值（前端「绕组温度」组 = 6 个测点编码一起过滤），
   // 单值保持 point_code = $n，多值用 (point_code = $n OR ...)。全部参数化。
   char points[8][40];
@@ -722,11 +725,11 @@ int pg_get_alarms_page(int page, int page_size, unsigned long long *total_out,
 
   // 先取总数（带相同过滤条件）：wind_alarm 为只追加的告警流水表，
   // 规模远小于秒级明细表。过滤列参数编号从 $1 起。
-  char count_sql[768];
-  const char *cvals[16];
+  char count_sql[896];
+  const char *cvals[20];
   int cn = 0;
   strcpy(count_sql, "SELECT count(*) FROM wind_alarm");
-  char cwhere[448] = "";
+  char cwhere[640] = "";
   int cidx = 1;
   int has_where = 0;
   if (alarm_only) {
@@ -801,6 +804,14 @@ int pg_get_alarms_page(int page, int page_size, unsigned long long *total_out,
     cvals[cn++] = like_pattern;
     has_where = 1;
   }
+  if (use_date) {
+    const char *conj = has_where ? " AND" : " WHERE";
+    snprintf(cwhere + strlen(cwhere), sizeof(cwhere) - strlen(cwhere),
+             "%s ts >= $%d::date AND ts < ($%d::date + 1)", conj, cidx, cidx);
+    cidx++;
+    cvals[cn++] = date;
+    has_where = 1;
+  }
   strcat(count_sql, cwhere);
   PGresult *cres = PQexecParams(s_conn, count_sql, cn, NULL,
                                 cn > 0 ? cvals : NULL, NULL, NULL, 0);
@@ -824,9 +835,10 @@ int pg_get_alarms_page(int page, int page_size, unsigned long long *total_out,
   char limitbuf[16], offsetbuf[32];
   snprintf(limitbuf, sizeof(limitbuf), "%d", page_size);
   snprintf(offsetbuf, sizeof(offsetbuf), "%lld", offset);
-  const char *vals[18] = {limitbuf, offsetbuf, NULL, NULL, NULL, NULL,
+  const char *vals[22] = {limitbuf, offsetbuf, NULL, NULL, NULL, NULL,
                           NULL, NULL, NULL, NULL, NULL, NULL,
-                          NULL, NULL, NULL, NULL, NULL, NULL};
+                          NULL, NULL, NULL, NULL, NULL, NULL,
+                          NULL, NULL, NULL, NULL};
   int vn = 2;
 
   // 分页查询：$1=LIMIT $2=OFFSET，过滤列从 $3 起
@@ -841,9 +853,9 @@ int pg_get_alarms_page(int page, int page_size, unsigned long long *total_out,
       " range_1h, range_20s,"
       " alarm_value"
       " FROM wind_alarm";
-  char sql[1152];
+  char sql[1400];
   strcpy(sql, SELECT_COLS);
-  char where[448] = "";
+  char where[640] = "";
   int widx = 3;
   int whas = 0;
   if (alarm_only) {
@@ -916,6 +928,14 @@ int pg_get_alarms_page(int page, int page_size, unsigned long long *total_out,
     vals[vn++] = like_pattern;
     vals[vn++] = like_pattern;
     vals[vn++] = like_pattern;
+    whas = 1;
+  }
+  if (use_date) {
+    const char *conj = whas ? " AND" : " WHERE";
+    snprintf(where + strlen(where), sizeof(where) - strlen(where),
+             "%s ts >= $%d::date AND ts < ($%d::date + 1)", conj, widx, widx);
+    widx++;
+    vals[vn++] = date;
     whas = 1;
   }
   strcat(sql, where);
