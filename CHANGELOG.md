@@ -19,6 +19,15 @@
   - 401 拒绝路径与 200 成功响应后均执行 `memset(nm/pw, 0, sizeof(...))`。
   - 位置: `net.c:1033-1077`
 
+### Changed
+- **升级内置 Mongoose 至上游 `1bf4afac`（2026-12-06）**
+  - 原快照为 `d275b0a4`（2026-11-28），升级后 `mongoose.c` +603/-339 行、`mongoose.h` +93/-52 行。
+  - 两个文件均为上游干净快照，无本地补丁；版本宏仍为 `MG_VERSION "7.24"`，需按 commit 识别。
+  - 与本项目相关的修复：TLS P-256 CertificateVerify 的 ASN.1 DER 编码修正、`http_cb` 的 Content-Length/连接关闭处理。
+  - 其余改动集中在嵌入式 Flash/OTA/LittleFS、SPI/PHY/radio 驱动与 MQTT，本项目未使用。
+  - 验证：PG 模式重编通过；HTTP `200`、HTTPS TLS1.3 `200`、WS 认证后 `101`、未认证 `403`。
+  - 位置: `mongoose.c`, `mongoose.h`
+
 ### Verification — 全量测试通过
 本次改动后重新编译前后端并执行完整测试套件，结果如下：
 

@@ -2960,100 +2960,112 @@ void mg_error(struct mg_connection *c, const char *fmt, ...) {
 
 
 
-
-#ifdef MG_OTA_PUBLIC_KEY
-
-
-#endif
-
-#if MG_OTA != MG_OTA_NONE && MG_OTA != MG_OTA_CUSTOM
-
-static char *s_addr;      // Current address to write to
-static size_t s_size;     // Firmware size to flash. In-progress indicator
-static uint32_t s_crc32;  // Firmware checksum
-
-bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash) {
-  bool ok = false;
-  if (s_size) {
-    MG_ERROR(("OTA already in progress. Call mg_ota_end()"));
-  } else {
-    size_t half = flash->size / 2;
-    s_crc32 = 0;
-    s_addr = (char *) flash->start + half;
-    MG_DEBUG(("FW %lu bytes, max %lu", new_firmware_size, half));
-    if (new_firmware_size < half) {
-      ok = true;
-      s_size = new_firmware_size;
-      MG_INFO(("Starting OTA, firmware size %lu", s_size));
-    } else {
-      MG_ERROR(("Firmware %lu is too big to fit %lu", new_firmware_size, half - flash->align));
-    }
-  }
-  return ok;
+// Read function for memory-mapped (XIP) flash, usable as mg_flash read_fn
+bool mg_flash_read_xip(void *addr, void *buf, size_t len) {
+  memmove(buf, addr, len);
+  return true;
 }
 
-bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash) {
-  bool ok = false;
-  if (s_size == 0) {
-    MG_ERROR(("OTA is not started, call mg_ota_begin()"));
-  } else if (s_addr + MG_ROUND_UP(len, flash->align) >
-             (char *) flash->start + flash->size) {
-    MG_ERROR(("Flash overflow: attempting to write past the flash boundary"));
-  } else {
-    size_t len_aligned_down = MG_ROUND_DOWN(len, flash->align);
-    if (len_aligned_down) ok = flash->write_fn(s_addr, buf, len_aligned_down);
-    if (len_aligned_down < len) {
-      size_t left = len - len_aligned_down;
-      char tmp[flash->align];
-      memset(tmp, 0xff, sizeof(tmp));
-      memcpy(tmp, (char *) buf + len_aligned_down, left);
-      ok = flash->write_fn(s_addr + len_aligned_down, tmp, sizeof(tmp));
-    }
-    s_crc32 = mg_crc32(s_crc32, (char *) buf, len);  // Update CRC
-    MG_DEBUG(("%#x %p %lu -> %d", s_addr - len, buf, len, ok));
-    s_addr += len;
-  }
-  return ok;
+// JEDEC SPI NOR commands
+#define MG_SPI_FLASH_WREN 0x06  // Write enable
+#define MG_SPI_FLASH_RDSR 0x05  // Read status register: bit 0 busy, 1 WEL
+#define MG_SPI_FLASH_READ 0x03  // Read data
+#define MG_SPI_FLASH_PP 0x02    // Page program
+#define MG_SPI_FLASH_SE 0x20    // 4k sector erase
+#define MG_SPI_FLASH_RDID 0x9f  // Read JEDEC ID: vendor, type, log2(size)
+#define MG_SPI_FLASH_RDP 0xab   // Release from deep power-down
+#define MG_SPI_FLASH_SECSZ 4096
+#define MG_SPI_FLASH_PAGESZ 256
+
+// Sends cmd, then a 3-byte address if use_addr is true, then writes wbuf or
+// reads into rbuf, len bytes, in one chip-select cycle
+static void spi_flash_cmd(struct mg_spi *spi, uint8_t cmd, bool use_addr,
+                          size_t addr, const void *wbuf, void *rbuf,
+                          size_t len) {
+  uint8_t hdr[4] = {cmd, (uint8_t) (addr >> 16), (uint8_t) (addr >> 8),
+                    (uint8_t) addr};
+  spi->begin(spi->spi);
+  spi->txn(spi->spi, hdr, NULL, use_addr ? 4 : 1);
+  if (len > 0) spi->txn(spi->spi, (uint8_t *) wbuf, (uint8_t *) rbuf, len);
+  spi->end(spi->spi);
 }
 
-bool mg_ota_flash_end(struct mg_flash *flash) {
-  char *base = (char *) flash->start + flash->size / 2;
-  bool ok = false;
-  int prev_state = MG_OTA_STATE_GET();
-  if (s_size) {
-    size_t size = (size_t) (s_addr - base);
-    uint32_t crc32 = mg_crc32(0, base, s_size);
-    if (size == s_size && crc32 == s_crc32) ok = true;
-    MG_DEBUG(("CRC: %x/%x, size: %lu/%lu, status: %s", s_crc32, crc32, s_size,
-              size, ok ? "ok" : "fail"));
-#ifdef MG_OTA_PUBLIC_KEY
-    if (ok) {
-      bool signed_fw = s_size > 68 &&
-                       memcmp((uint8_t *) base + s_size - 4, "MGSG", 4) == 0;
-      if (signed_fw) {
-        static const uint8_t s_pubkey[] = MG_OTA_PUBLIC_KEY;
-        uint8_t hash[32];
-        size_t fw_size = s_size - 68;  // strip 64-byte sig + 4-byte magic
-        mg_sha256(hash, (uint8_t *) base, fw_size);
-        ok = mg_p256_verify(s_pubkey, hash, sizeof(hash),
-                            (uint8_t *) base + fw_size) == 1;
-        MG_INFO(("Signature: %s", ok ? "ok" : "fail"));
-      } else {
-        ok = false;
-        MG_ERROR(("Unsigned firmware rejected"));
-      }
-    }
-#endif
-    s_size = 0;
-    if (ok) MG_OTA_STATE_SET(MG_OTA_TESTING);
-    if (ok) ok = flash->swap_fn();
-    if (!ok) MG_OTA_STATE_SET(prev_state); // undo state in case of failure
-  }
-  MG_INFO(("Finishing OTA: %s", ok ? "ok" : "fail"));
-  return ok;
+// Returns the status register
+static uint8_t spi_flash_status(struct mg_spi *spi) {
+  uint8_t sr = 0xff;
+  spi_flash_cmd(spi, MG_SPI_FLASH_RDSR, false, 0, NULL, &sr, 1);
+  return sr;
 }
 
-#endif
+// Waits up to ms milliseconds for a program or erase to finish
+static bool spi_flash_wait(struct mg_spi *spi, uint64_t ms) {
+  uint64_t deadline = mg_millis() + ms + 1;
+  while (spi_flash_status(spi) & 1) {
+    if (mg_millis() > deadline) {
+      MG_ERROR(("SPI flash timeout"));
+      return false;
+    }
+  }
+  return true;
+}
+
+// Sends write enable. Returns false if the chip did not set WEL, e.g. there
+// is no chip, or it ignores writes
+static bool spi_flash_wren(struct mg_spi *spi) {
+  spi_flash_cmd(spi, MG_SPI_FLASH_WREN, false, 0, NULL, NULL, 0);
+  if ((spi_flash_status(spi) & 3) == 2) return true;
+  MG_ERROR(("SPI flash write enable failed"));
+  return false;
+}
+
+// Wakes the chip and reads its ID. Sets size from the ID, max 16 MB
+bool mg_spi_flash_init(struct mg_spi *spi, size_t *size) {
+  uint8_t id[3] = {0, 0, 0};
+  uint64_t t;
+  spi_flash_cmd(spi, MG_SPI_FLASH_RDP, false, 0, NULL, NULL, 0);
+  t = mg_millis() + 2;  // Wake-up takes microseconds
+  while (mg_millis() < t) (void) 0;
+  spi_flash_cmd(spi, MG_SPI_FLASH_RDID, false, 0, NULL, id, sizeof(id));
+  if (id[0] == 0 || id[0] == 0xff || id[2] < 0x10 || id[2] > 0x20) {
+    MG_ERROR(("No SPI flash, ID %02x %02x %02x", id[0], id[1], id[2]));
+    return false;
+  }
+  if (id[2] > 0x18) {
+    MG_INFO(("SPI flash: 3-byte addresses, using the first 16 MB"));
+    id[2] = 0x18;
+  }
+  *size = (size_t) 1 << id[2];
+  MG_INFO(("SPI flash %02x %02x, %lu bytes", id[0], id[1],
+           (unsigned long) *size));
+  return true;
+}
+
+// Reads len bytes at flash offset ofs into buf
+bool mg_spi_flash_read(struct mg_spi *spi, size_t ofs, void *buf, size_t len) {
+  spi_flash_cmd(spi, MG_SPI_FLASH_READ, true, ofs, NULL, buf, len);
+  return true;
+}
+
+// Writes len bytes at flash offset ofs, a page at most per program command.
+// Erases each 4k sector when the write reaches its start
+bool mg_spi_flash_write(struct mg_spi *spi, size_t ofs, const void *buf,
+                        size_t len) {
+  const uint8_t *p = (const uint8_t *) buf;
+  while (len > 0) {
+    size_t n = MG_SPI_FLASH_PAGESZ - ofs % MG_SPI_FLASH_PAGESZ;
+    if (n > len) n = len;
+    if (ofs % MG_SPI_FLASH_SECSZ == 0) {
+      if (!spi_flash_wren(spi)) return false;
+      spi_flash_cmd(spi, MG_SPI_FLASH_SE, true, ofs, NULL, NULL, 0);
+      if (!spi_flash_wait(spi, 1000)) return false;  // Chips differ, 20-400 ms
+    }
+    if (!spi_flash_wren(spi)) return false;
+    spi_flash_cmd(spi, MG_SPI_FLASH_PP, true, ofs, p, NULL, n);
+    if (!spi_flash_wait(spi, 50)) return false;  // Usually 3 ms max
+    ofs += n, p += n, len -= n;
+  }
+  return true;
+}
 
 #ifdef MG_ENABLE_LINES
 #line 1 "src/fmt.c"
@@ -5385,7 +5397,7 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
     while (c->pfn_data == NULL && ofs < c->recv.len) {
       const char *buf = (char *) c->recv.buf + ofs;
       int n = mg_http_parse(buf, c->recv.len - ofs, &hm);
-      struct mg_str *te;  // Transfer - encoding header
+      struct mg_str *hcl, *te;  // Content-Length and Transfer-encoding headers
       bool is_chunked = false, is_http_1_0 = false;
       size_t old_len = c->recv.len;
       if (n < 0) {
@@ -5405,8 +5417,11 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
         c->pfn = NULL;
         return;
       }
-      if (ev == MG_EV_CLOSE) {  // If client did not set Content-Length
-        hm.message.len = c->recv.len - ofs;  // and closes now, deliver MSG
+      hcl = mg_http_get_header(&hm, "Content-Length");
+      if (ev == MG_EV_CLOSE && (hcl == NULL || c->is_client)) {
+        // - a server responded to HEAD with optional Content-Length (no body)
+        // - a client sent no Content-Length and closed --> deliver MSG
+        hm.message.len = c->recv.len - ofs;
         hm.body.len = hm.message.len - (size_t) (hm.body.buf - hm.message.buf);
       }
       is_http_1_0 =
@@ -5420,7 +5435,7 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
           mg_error(c, "Invalid Transfer-Encoding");  // See #2460
           return;
         }
-      } else if (mg_http_get_header(&hm, "Content-length") == NULL) {
+      } else if (hcl == NULL) {
         // #2593: HTTP packets must contain either Transfer-Encoding or
         // Content-length
         bool is_response = mg_ncasecmp(hm.method.buf, "HTTP/", 5) == 0;
@@ -7116,6 +7131,10 @@ bool mg_l2_pppoe_rx(struct mg_tcpip_if *ifp, enum mg_l2proto *proto,
 #define MG_LFS_FD_BASE 12000  // Starting file descriptor number
 #endif
 
+#ifndef MG_LFS_FLASH
+#define MG_LFS_FLASH mg_flash  // Flash used by the FS, struct mg_flash *
+#endif
+
 #if LFS_USE_RAM && !defined(MG_LFS_BLOCK_SIZE)
 #define MG_LFS_BLOCK_SIZE 8192
 #endif
@@ -7155,25 +7174,27 @@ static struct lfs_config s_cfg = {
     .lookahead_size = MG_LFS_BUF_SIZE / 8,
 };
 
-static bool flash_write_buf(void *addr, const void *buf, size_t len) {
-#if LFS_USE_RAM
-  memmove(addr, buf, len);
-  return true;
-#else
-  return mg_flash != NULL && mg_flash->write_fn(addr, buf, len);
-#endif
-}
-
 static int lfs_driver_read(const struct lfs_config *cfg, lfs_block_t block,
                            lfs_off_t off, void *buf, lfs_size_t len) {
-  memmove(buf, &s_fs[block * cfg->block_size + off], len);
+  uint8_t *src = &s_fs[block * cfg->block_size + off];
+#if LFS_USE_RAM
+  memmove(buf, src, len);
+#else
+  struct mg_flash *f = MG_LFS_FLASH;  // Variable: &x != NULL is a warning
+  if (f == NULL || !f->read_fn(src, buf, len)) return LFS_ERR_IO;
+#endif
   return 0;
 }
 
 static int lfs_driver_prog(const struct lfs_config *cfg, lfs_block_t block,
                            lfs_off_t off, const void *buf, lfs_size_t len) {
   uint8_t *dst = &s_fs[block * cfg->block_size + off];
-  if (!flash_write_buf(dst, buf, len)) return LFS_ERR_IO;
+#if LFS_USE_RAM
+  memmove(dst, buf, len);
+#else
+  struct mg_flash *f = MG_LFS_FLASH;
+  if (f == NULL || !f->write_fn(dst, buf, len)) return LFS_ERR_IO;
+#endif
   return 0;
 }
 
@@ -7199,24 +7220,24 @@ bool mg_lfs_init(size_t size) {
     if (s_ram_fs == NULL) s_ram_fs = (uint8_t *) mg_calloc(1, size);
     s_fs = s_ram_fs;
 #else
-    {
-      // Some flash attributes may be initialised on ota_begin
-      int lev = mg_log_level;
-      mg_log_level = MG_LL_NONE;
-      mg_ota_begin(1);
-      mg_ota_end();
-      mg_log_set(lev);
-    }
-    if (mg_flash == NULL || mg_flash->secsz == 0 || mg_flash->size < size) {
-      MG_ERROR(("mg_flash %p secsz %zu flash_size %zu < size %zu", mg_flash, mg_flash->secsz, mg_flash->size, size));
-    } else if (mg_flash->write_fn == NULL) {
-      MG_ERROR(("flash write_fn == NULL"));
+    struct mg_flash *f = MG_LFS_FLASH;
+    if (f == NULL) {
+      MG_ERROR(("no flash"));
+    } else if (f->init_fn != NULL && !f->init_fn(f)) {
+      MG_ERROR(("flash init failed"));
+    } else if (f->secsz == 0 || f->size < size) {
+      MG_ERROR(("secsz %zu flash_size %zu < size %zu", f->secsz, f->size,
+                size));
+    } else if (f->read_fn == NULL || f->write_fn == NULL) {
+      MG_ERROR(("flash read_fn or write_fn == NULL"));
     } else {
-      s_cfg.block_size = mg_flash->secsz;
-      s_fs = (uint8_t *) mg_flash->start + mg_flash->size - size;
+      s_cfg.block_size = f->secsz;
+      s_fs = (uint8_t *) f->start + f->size - size;
     }
 #endif
-    if (s_fs == NULL || s_cfg.block_size == 0 || size % s_cfg.block_size != 0) {
+    // s_fs can be NULL for a flash that starts at 0, e.g. an SPI flash
+    if ((LFS_USE_RAM && s_fs == NULL) || s_cfg.block_size == 0 ||
+        size % s_cfg.block_size != 0) {
       MG_ERROR(("s_fs %p blk_size %zu size %zu", s_fs, s_cfg.block_size));
     } else {
       s_cfg.block_count = (lfs_size_t) (size / s_cfg.block_size);
@@ -8573,9 +8594,8 @@ int mg_mqtt_parse(const uint8_t *buf, size_t len, uint8_t version,
       m->ack = p[1];
       p += 2;
       if (version == 5) {
-        if (p >= end) return MQTT_MALFORMED;
         len_len = (uint32_t) decode_varint(p, (size_t) (end - p), &tmp);
-        if (!len_len) return MQTT_MALFORMED;
+        if (len_len == 0) return MQTT_MALFORMED;
         m->props_size = (size_t) tmp;
         m->props_start = (size_t) (p + len_len - buf);
         p += len_len + m->props_size;
@@ -8606,9 +8626,9 @@ int mg_mqtt_parse(const uint8_t *buf, size_t len, uint8_t version,
         p += 2;
       }
       if (p > end) return MQTT_MALFORMED;
-      if (version == 5 && p + 2 < end) {
+      if (version == 5) {
         len_len = (uint32_t) decode_varint(p, (size_t) (end - p), &tmp);
-        if (!len_len) return MQTT_MALFORMED;
+        if (len_len == 0) return MQTT_MALFORMED;
         m->props_size = (size_t) tmp;
         m->props_start = (size_t) (p + len_len - buf);
         p += len_len + m->props_size;
@@ -9378,6 +9398,7 @@ void mg_tcpip_call(struct mg_tcpip_if *ifp, int ev, void *ev_data) {
                          "TCPIP_EV_WIFI_SCAN_END", "TCPIP_EV_WIFI_CONNECT_ERR",
                          "TCPIP_EV_DRIVER",        "TCPIP_EV_STATE6_CHANGE",
                          "TCPIP_EV_PHY_RX",        "TCPIP_EV_PHY_TX",
+                         "TCPIP_EV_PHY_INIT",
                          "TCPIP_EV_USER"};
   if (ev != MG_TCPIP_EV_TIMER_1S && ev < (int) (sizeof(names) / sizeof(names[0]))) {
     MG_PROF_ADD(ifp, names[ev]); // TODO(): call MG_PROF_DUMP() MG_PROF_FREE()
@@ -11728,6 +11749,16 @@ void mg_tcpip_mapip(struct mg_connection *c, struct mg_addr *ip) {
 
 
 
+#ifdef MG_OTA_PUBLIC_KEY
+
+
+#endif
+
+// In strict C mode, e.g. -std=c99, stdlib.h may not declare alloca()
+#if !defined(alloca) && defined(__GNUC__)
+#define alloca(size) __builtin_alloca(size)
+#endif
+
 #ifndef MG_OTA_MAX_URL_LEN
 #define MG_OTA_MAX_URL_LEN 256
 #endif
@@ -11999,6 +12030,93 @@ void mg_ota_poll(struct mg_mgr *mgr) {
   }
 }
 
+static char *s_flash_addr;  // Current address to write to
+static size_t s_size;       // Firmware size to flash. In-progress indicator
+static uint32_t s_crc32;    // Firmware checksum
+
+bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash) {
+  bool ok = false;
+  if (s_size) {
+    MG_ERROR(("OTA already in progress. Call mg_ota_end()"));
+  } else {
+    size_t half = flash->size / 2;
+    s_crc32 = 0;
+    s_flash_addr = (char *) flash->start + half;
+    MG_DEBUG(("FW %lu bytes, max %lu", new_firmware_size, half));
+    if (new_firmware_size < half) {
+      ok = true;
+      s_size = new_firmware_size;
+      MG_INFO(("Starting OTA, firmware size %lu", s_size));
+    } else {
+      MG_ERROR(("Firmware %lu is too big to fit %lu", new_firmware_size, half - flash->align));
+    }
+  }
+  return ok;
+}
+
+bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash) {
+  bool ok = false;
+  if (s_size == 0) {
+    MG_ERROR(("OTA is not started, call mg_ota_begin()"));
+  } else if (s_flash_addr + MG_ROUND_UP(len, flash->align) >
+             (char *) flash->start + flash->size) {
+    MG_ERROR(("Flash overflow: attempting to write past the flash boundary"));
+  } else {
+    size_t len_aligned_down = MG_ROUND_DOWN(len, flash->align);
+    if (len_aligned_down) {
+      ok = flash->write_fn(s_flash_addr, buf, len_aligned_down);
+    }
+    if (len_aligned_down < len) {
+      size_t left = len - len_aligned_down;
+      char *tmp = (char *) alloca(flash->align);
+      memset(tmp, 0xff, flash->align);
+      memcpy(tmp, (char *) buf + len_aligned_down, left);
+      ok = flash->write_fn(s_flash_addr + len_aligned_down, tmp, flash->align);
+    }
+    s_crc32 = mg_crc32(s_crc32, (char *) buf, len);  // Update CRC
+    MG_DEBUG(("%#x %p %lu -> %d", s_flash_addr - len, buf, len, ok));
+    s_flash_addr += len;
+  }
+  return ok;
+}
+
+bool mg_ota_flash_end(struct mg_flash *flash) {
+  char *base = (char *) flash->start + flash->size / 2;
+  bool ok = false;
+  int prev_state = MG_OTA_STATE_GET();
+  if (s_size) {
+    size_t size = (size_t) (s_flash_addr - base);
+    uint32_t crc32 = mg_crc32(0, base, s_size);
+    if (size == s_size && crc32 == s_crc32) ok = true;
+    MG_DEBUG(("CRC: %x/%x, size: %lu/%lu, status: %s", s_crc32, crc32, s_size,
+              size, ok ? "ok" : "fail"));
+#ifdef MG_OTA_PUBLIC_KEY
+    if (ok) {
+      bool signed_fw = s_size > 68 &&
+                       memcmp((uint8_t *) base + s_size - 4, "MGSG", 4) == 0;
+      if (signed_fw) {
+        static const uint8_t s_pubkey[] = MG_OTA_PUBLIC_KEY;
+        uint8_t hash[32];
+        size_t fw_size = s_size - 68;  // strip 64-byte sig + 4-byte magic
+        mg_sha256(hash, (uint8_t *) base, fw_size);
+        ok = mg_p256_verify(s_pubkey, hash, sizeof(hash),
+                            (uint8_t *) base + fw_size) == 1;
+        MG_INFO(("Signature: %s", ok ? "ok" : "fail"));
+      } else {
+        ok = false;
+        MG_ERROR(("Unsigned firmware rejected"));
+      }
+    }
+#endif
+    s_size = 0;
+    if (ok) MG_OTA_STATE_SET(MG_OTA_TESTING);
+    if (ok) ok = flash->swap_fn();
+    if (!ok) MG_OTA_STATE_SET(prev_state); // undo state in case of failure
+  }
+  MG_INFO(("Finishing OTA: %s", ok ? "ok" : "fail"));
+  return ok;
+}
+
 #ifdef MG_ENABLE_LINES
 #line 1 "src/ota_ch32v307.c"
 #endif
@@ -12018,8 +12136,10 @@ static struct mg_flash s_mg_flash_ch32v307 = {
     480 * 1024,           // Size, first 320k is 0-wait
     4 * 1024,             // Sector size, 4k
     4,                    // Align, 32 bit
+    mg_flash_read_xip,
     mg_ch32v307_write,
     mg_ch32v307_swap,
+    NULL,  // No init
 };
 
 #define FLASH_BASE 0x40022000
@@ -12209,6 +12329,52 @@ bool mg_ota_end(void) {
 
 #if MG_OTA >= MG_OTA_RT1020 && MG_OTA <= MG_OTA_RT1180
 
+// Take non-specified Flash chip settings from dev board family
+#if MG_OTA == MG_OTA_RT1050
+#ifndef MG_IMXRT_HYPER
+#define MG_IMXRT_HYPER 1
+#endif
+#ifndef MG_IMXRT_SECTOR_SIZE
+#define MG_IMXRT_SECTOR_SIZE (256 * 1024)
+#endif
+#ifndef MG_IMXRT_BLOCK_SIZE
+#define MG_IMXRT_BLOCK_SIZE (256 * 1024)
+#endif
+#ifndef MG_IMXRT_PAGE_SIZE
+#define MG_IMXRT_PAGE_SIZE 512
+#endif
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (64 * 1024 * 1024)
+#endif
+#else  // rest of the boards
+#ifndef MG_IMXRT_HYPER
+#define MG_IMXRT_HYPER 0
+#endif
+#ifndef MG_IMXRT_SECTOR_SIZE
+#define MG_IMXRT_SECTOR_SIZE (4 * 1024)
+#endif
+#ifndef MG_IMXRT_BLOCK_SIZE
+#define MG_IMXRT_BLOCK_SIZE (64 * 1024)
+#endif
+#ifndef MG_IMXRT_PAGE_SIZE
+#define MG_IMXRT_PAGE_SIZE 256
+#endif
+#if MG_OTA == MG_OTA_RT1180  // now define per-board flash size
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (16 * 1024 * 1024)
+#endif
+#else  // rest of the boards
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (8 * 1024 * 1024)
+#endif  // default flash size gate
+#endif  // per-board flash size
+#endif  // default flash settings
+
+#ifndef MG_IMXRT_PARAM_SECTOR_COUNT
+// Number of small parameter sectors at the bottom of flash
+#define MG_IMXRT_PARAM_SECTOR_COUNT 0
+#endif
+
 static bool mg_imxrt_write(void *, const void *, size_t);
 static bool mg_imxrt_swap(void);
 
@@ -12226,12 +12392,14 @@ static bool mg_imxrt_swap(void);
 #define FLEXSPI_NOR_INSTANCE 2
 #endif
 
-#if MG_OTA == MG_OTA_RT1050
-#define MG_IMXRT_SECTOR_SIZE (256 * 1024)
-#define MG_IMXRT_PAGE_SIZE 512
+#if MG_OTA == MG_OTA_RT1180
+#ifndef MG_FLEXSPI_SERIAL_CLK_FREQ
+#define MG_FLEXSPI_SERIAL_CLK_FREQ 5  // 100MHz
+#endif
 #else
-#define MG_IMXRT_SECTOR_SIZE (4 * 1024)
-#define MG_IMXRT_PAGE_SIZE 256
+#ifndef MG_FLEXSPI_SERIAL_CLK_FREQ
+#define MG_FLEXSPI_SERIAL_CLK_FREQ 7  // 133MHz
+#endif
 #endif
 
 // TODO(): fill at init, support more devices in a dynamic way
@@ -12241,8 +12409,10 @@ static struct mg_flash s_mg_flash_imxrt = {
     4 * 1024 * 1024,                // Size, 4mb
     MG_IMXRT_SECTOR_SIZE,           // Sector size
     MG_IMXRT_PAGE_SIZE,             // Align
+    mg_flash_read_xip,
     mg_imxrt_write,
     mg_imxrt_swap,
+    NULL,  // No init
 };
 
 struct mg_flexspi_lut_seq {
@@ -12337,6 +12507,7 @@ struct mg_flexspi_nor_config {
 #define MG_FLEXSPI_4PAD 2
 #define MG_FLEXSPI_8PAD 3
 
+// [1]'s 0x06 sets 6 post-read latency cycles, otherwise use a lower speed
 #define MG_FLEXSPI_QSPI_LUT                                                    \
   {                                                                            \
     [0] = MG_FLEXSPI_LUT_SEQ(MG_CMD_SDR, MG_FLEXSPI_1PAD, 0xEB, MG_RADDR_SDR,  \
@@ -12359,6 +12530,7 @@ struct mg_flexspi_nor_config {
                                       MG_STOP, MG_FLEXSPI_1PAD, 0x0),          \
   }
 
+// [1]'s 0x0c sets HyperBus post-address latency; use a lower speed if needed
 #define MG_FLEXSPI_HYPER_LUT                                                  \
   {                                                                           \
     [0] = MG_FLEXSPI_LUT_SEQ(MG_CMD_DDR, MG_FLEXSPI_8PAD, 0xA0, MG_RADDR_DDR, \
@@ -12581,15 +12753,31 @@ struct mg_flexspi_nor_driver_interface {
 
 static bool s_flash_irq_disabled;
 
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+MG_IRAM static size_t flash_sector_size(volatile uint32_t *dst) {
+  char *base = (char *) s_mg_flash_imxrt.start;
+  size_t offset = (size_t) ((char *) dst - base);
+  size_t params = MG_IMXRT_PARAM_SECTOR_COUNT * MG_IMXRT_SECTOR_SIZE;
+  if (offset >= params) return MG_IMXRT_BLOCK_SIZE;
+  return s_mg_flash_imxrt.secsz;
+}
+#endif
+
 MG_IRAM static bool flash_page_start(volatile uint32_t *dst) {
   char *base = (char *) s_mg_flash_imxrt.start,
        *end = base + s_mg_flash_imxrt.size;
   volatile char *p = (char *) dst;
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  return p >= base && p < end && ((p - base) % flash_sector_size(dst)) == 0;
+#else
   return p >= base && p < end && ((p - base) % s_mg_flash_imxrt.secsz) == 0;
+#endif
 }
 
-#if MG_OTA == MG_OTA_RT1050
-// Configuration for Hyper flash memory
+#if MG_IMXRT_HYPER
+// Configuration for HyperFlash memory
+// serialClkFreq, dataValidTime, and lookupTable (MG_FLEXSPI_HYPER_LUT code)
+// must agree to flash specs
 static struct mg_flexspi_nor_config default_config = {
     .memConfig =
         {
@@ -12603,8 +12791,8 @@ static struct mg_flexspi_nor_config default_config = {
                 MG_BIT(6) | MG_BIT(4) | MG_BIT(3) | MG_BIT(0),
             .deviceType = 1,  // serial NOR
             .sflashPadType = 8,
-            .serialClkFreq = 7,  // 133MHz
-            .sflashA1Size = 64 * 1024 * 1024,
+            .serialClkFreq = MG_FLEXSPI_SERIAL_CLK_FREQ,
+            .sflashA1Size = MG_IMXRT_FLASH_SIZE,
             .dataValidTime = {15, 0},
             .busyOffset = 15,
             .busyBitPolarity = 1,
@@ -12612,22 +12800,16 @@ static struct mg_flexspi_nor_config default_config = {
             .lookupTable = MG_FLEXSPI_HYPER_LUT,
             .lutCustomSeq = MG_LUT_CUSTOM_SEQ,
         },
-    .pageSize = 512,
-    .sectorSize = 256 * 1024,
+    .pageSize = MG_IMXRT_PAGE_SIZE,
+    .sectorSize = MG_IMXRT_SECTOR_SIZE,
     .ipcmdSerialClkFreq = 1,
     .serialNorType = 1u,
-    .blockSize = 256 * 1024,
+    .blockSize = MG_IMXRT_BLOCK_SIZE,
     .isUniformBlockSize = true};
 #else
-// Note: this QSPI configuration works for RTs supporting QSPI
 // Configuration for QSPI memory
-#if MG_OTA == MG_OTA_RT1180
-#define MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ 5  // 100MHz
-#define MG_FLEXSPI_QSPI_FLASH_SIZE (16 * 1024 * 1024)
-#else
-#define MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ 7  // 133MHz
-#define MG_FLEXSPI_QSPI_FLASH_SIZE (8 * 1024 * 1024)
-#endif
+// serialClkFreq (AHB/read clock) and lookupTable (MG_FLEXSPI_QSPI_LUT code)
+// must agree to flash specs
 static struct mg_flexspi_nor_config default_config = {
     .memConfig = {.tag = MG_FLEXSPI_CFG_BLK_TAG,
                   .version = MG_FLEXSPI_CFG_BLK_VERSION,
@@ -12637,13 +12819,13 @@ static struct mg_flexspi_nor_config default_config = {
                   .controllerMiscOption = MG_BIT(4),
                   .deviceType = 1,  // serial NOR
                   .sflashPadType = 4,
-                  .serialClkFreq = MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ,
-                  .sflashA1Size = MG_FLEXSPI_QSPI_FLASH_SIZE,
+                  .serialClkFreq = MG_FLEXSPI_SERIAL_CLK_FREQ,
+                  .sflashA1Size = MG_IMXRT_FLASH_SIZE,
                   .lookupTable = MG_FLEXSPI_QSPI_LUT},
-    .pageSize = 256,
-    .sectorSize = 4 * 1024,
+    .pageSize = MG_IMXRT_PAGE_SIZE,
+    .sectorSize = MG_IMXRT_SECTOR_SIZE,
     .ipcmdSerialClkFreq = 1,
-    .blockSize = 64 * 1024,
+    .blockSize = MG_IMXRT_BLOCK_SIZE,
     .isUniformBlockSize = false};
 #endif
 
@@ -12693,8 +12875,13 @@ MG_IRAM static bool flash_erase(struct mg_flexspi_nor_config *config,
 
   void *dst = (void *) ((char *) addr - (char *) s_mg_flash_imxrt.start);
 
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  bool ok = (flexspi_nor->erase(FLEXSPI_NOR_INSTANCE, config, (uint32_t) dst,
+                                flash_sector_size(addr)) == 0);
+#else
   bool ok = (flexspi_nor->erase(FLEXSPI_NOR_INSTANCE, config, (uint32_t) dst,
                                 s_mg_flash_imxrt.secsz) == 0);
+#endif
   MG_DEBUG(("Sector starting at %p erasure: %s", addr, ok ? "ok" : "fail"));
   return ok;
 }
@@ -12757,14 +12944,13 @@ MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
       }
 #else
       // When supported, prefer the read API call.
-      uint32_t src_ofs =
-          (uint32_t) src - (uint32_t) s_mg_flash_imxrt.start;
-      status = flexspi_nor->read(FLEXSPI_NOR_INSTANCE, config_ptr, tmp,
-                                 src_ofs, s_mg_flash_imxrt.align);
+      uint32_t src_ofs = (uint32_t) src - (uint32_t) s_mg_flash_imxrt.start;
+      status = flexspi_nor->read(FLEXSPI_NOR_INSTANCE, config_ptr, tmp, src_ofs,
+                                 s_mg_flash_imxrt.align);
 #endif
       if (status == 0) {
-        status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr,
-                                      dst_ofs, tmp);
+        status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr, dst_ofs,
+                                      tmp);
       }
     } else {
       status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr,
@@ -12796,7 +12982,11 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
 }
 
 MG_IRAM static bool mg_imxrt_swap(void) {
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  size_t ss = MG_IMXRT_BLOCK_SIZE;
+#else
   size_t ss = s_mg_flash_imxrt.secsz;
+#endif
   char *p1 = (char *) s_mg_flash_imxrt.start;
   char *p2 = p1 + s_mg_flash_imxrt.size / 2;
   size_t s = s_mg_flash_imxrt.size / 2 - ss;
@@ -12810,7 +13000,11 @@ MG_IRAM static bool mg_imxrt_swap(void) {
 }
 
 bool mg_ota_begin(size_t new_firmware_size) {
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  size_t max = s_mg_flash_imxrt.size / 2 - MG_IMXRT_BLOCK_SIZE;
+#else
   size_t max = s_mg_flash_imxrt.size / 2 - s_mg_flash_imxrt.secsz;
+#endif
   if (new_firmware_size > max) {
     MG_ERROR(("Firmware %lu too big for single-bank OTA, max %lu",
               new_firmware_size, max));
@@ -12848,14 +13042,17 @@ struct mg_flash *mg_flash = &s_mg_flash_imxrt;
 
 static bool mg_mcxn_write(void *, const void *, size_t);
 static bool mg_mcxn_swap(void);
+static bool mg_mcxn_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_mcxn = {
     (void *) 0,  // Start, filled at init
     0,           // Size, filled at init
     0,           // Sector size, filled at init
     0,           // Align, filled at init
+    mg_flash_read_xip,
     mg_mcxn_write,
     mg_mcxn_swap,
+    mg_mcxn_init,
 };
 
 struct mg_flash_config {
@@ -12997,22 +13194,27 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
   *(volatile unsigned long *) 0xe000ed0c = 0x5fa0004;
 }
 
-bool mg_ota_begin(size_t new_firmware_size) {
+// Fills flash start, size, sector size and alignment from the ROM driver
+static bool mg_mcxn_init(struct mg_flash *flash) {
   uint32_t status;
   struct mg_flash_config config;
   if ((status = mg_flash_driver->init(&config)) != 0) {
     MG_ERROR(("Flash driver init error: %lu", status));
     return false;
   }
-  s_mg_flash_mcxn.start = (void *) config.addr;
-  s_mg_flash_mcxn.size = config.size;
-  s_mg_flash_mcxn.secsz = config.sector_size;
-  s_mg_flash_mcxn.align = config.page_size;
+  flash->start = (void *) config.addr;
+  flash->size = config.size;
+  flash->secsz = config.sector_size;
+  flash->align = config.page_size;
   mg_flash_driver->deinit(&config);
   MG_DEBUG(
       ("%lu-byte flash @%p, using %lu-byte sectors with %lu-byte-aligned pages",
-       s_mg_flash_mcxn.size, s_mg_flash_mcxn.start, s_mg_flash_mcxn.secsz,
-       s_mg_flash_mcxn.align));
+       flash->size, flash->start, flash->secsz, flash->align));
+  return true;
+}
+
+bool mg_ota_begin(size_t new_firmware_size) {
+  if (!mg_mcxn_init(&s_mg_flash_mcxn)) return false;
   return mg_ota_flash_begin(new_firmware_size, &s_mg_flash_mcxn);
 }
 
@@ -13087,8 +13289,10 @@ static bool s_mcxw71_failed;
 
 static bool mg_mcxw71_write(void *, const void *, size_t);
 static bool mg_mcxw71_swap(void);
+static bool mg_mcxw71_init(struct mg_flash *);
 static struct mg_flash s_mg_flash_mcxw71 = {
-    (void *) 0, 0x100000, 8192, 16, mg_mcxw71_write, mg_mcxw71_swap};
+    (void *) 0,        0x100000,        8192,           16,
+    mg_flash_read_xip, mg_mcxw71_write, mg_mcxw71_swap, mg_mcxw71_init};
 struct mg_flash *mg_flash = &s_mg_flash_mcxw71;
 
 // Everything called while flash is busy, or after the application has been
@@ -13160,17 +13364,22 @@ MG_IRAM static void mg_mcxw71_apply(size_t size) {
   for (;;) __NOP();
 }
 
-bool mg_ota_begin(size_t new_firmware_size) {
-  uint32_t status;
-  if (s_mcxw71_size != 0 || new_firmware_size == 0) return false;
-  status = MG_MCXW71_FLASH_API->init(&s_mcxw71_config);
+// Initialises the ROM flash API and fills the flash size
+static bool mg_mcxw71_init(struct mg_flash *flash) {
+  uint32_t status = MG_MCXW71_FLASH_API->init(&s_mcxw71_config);
   if (status != 0 || s_mcxw71_config.mem[0].base != 0 ||
       s_mcxw71_config.mem[0].size < 16384 ||
       (s_mcxw71_config.mem[0].size % 16384) != 0) {
     MG_ERROR(("Flash init failed: %lu", (unsigned long) status));
     return false;
   }
-  s_mg_flash_mcxw71.size = s_mcxw71_config.mem[0].size;
+  flash->size = s_mcxw71_config.mem[0].size;
+  return true;
+}
+
+bool mg_ota_begin(size_t new_firmware_size) {
+  if (s_mcxw71_size != 0 || new_firmware_size == 0) return false;
+  if (!mg_mcxw71_init(&s_mg_flash_mcxw71)) return false;
   if (!mg_ota_flash_begin(new_firmware_size, &s_mg_flash_mcxw71)) return false;
   s_mcxw71_size = new_firmware_size;
   s_mcxw71_received = s_mcxw71_pending = 0;
@@ -13258,7 +13467,10 @@ static struct mg_flash s_mg_flash_picosdk = {
 #endif
     FLASH_SECTOR_SIZE,  // Sector size, from hardware_flash
     FLASH_PAGE_SIZE,    // Align, from hardware_flash
-    mg_picosdk_write,      mg_picosdk_swap,
+    mg_flash_read_xip,
+    mg_picosdk_write,
+    mg_picosdk_swap,
+    NULL,  // No init
 };
 
 #define MG_MODULO2(x, m) ((x) & ((m) -1))
@@ -13432,8 +13644,10 @@ static struct mg_flash s_mg_flash_frdm = {(void *) 0x08000000,  // Start,
                                           0x200000,             // Size
                                           0x1000,               // Sector size
                                           0x100,                // Align
+                                          mg_flash_read_xip,
                                           mg_frdm_write,
-                                          mg_frdm_swap};
+                                          mg_frdm_swap,
+                                          NULL};  // No init
 
 struct mg_flexspi_lut_seq {
   uint8_t seqNum;
@@ -13794,14 +14008,17 @@ struct mg_flash *mg_flash = &s_mg_flash_frdm;
 
 static bool mg_stm32f_write(void *, const void *, size_t);
 static bool mg_stm32f_swap(void);
+static bool mg_stm32f_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_stm32f = {
     (void *) 0x08000000,  // Start
-    0,                    // Size, FLASH_SIZE_REG
+    0,                    // Size, FLASH_SIZE_REG, set by init
     0,                    // Irregular sector size
     32,                   // Align, 256 bit
+    mg_flash_read_xip,
     mg_stm32f_write,
     mg_stm32f_swap,
+    mg_stm32f_init,
 };
 
 #define MG_FLASH_BASE 0x40023c00
@@ -14011,9 +14228,15 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
   *(volatile uint32_t *) 0xe000ed0cU = 0x5fa0004U;  // NVIC_SystemReset()
 }
 
+// Fills the flash size, read from the chip
+static bool mg_stm32f_init(struct mg_flash *flash) {
+  flash->size = flash_size();
+  return true;
+}
+
 bool mg_ota_begin(size_t new_firmware_size) {
   size_t max;
-  s_mg_flash_stm32f.size = flash_size();
+  mg_stm32f_init(&s_mg_flash_stm32f);
 #ifdef __ZEPHYR__
   *((uint32_t *)0xE000ED94) = 0;
   MG_DEBUG(("Jailbreak %s", *((uint32_t *)0xE000ED94) == 0 ? "successful" : "failed"));
@@ -14050,14 +14273,17 @@ struct mg_flash *mg_flash = &s_mg_flash_stm32f;
 
 static bool mg_stm32h5_write(void *, const void *, size_t);
 static bool mg_stm32h5_swap(void);
+static bool mg_stm32h5_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_stm32h5 = {
     (void *) 0x08000000,  // Start
-    0,                    // Size, FLASHSIZE_BASE
+    0,                    // Size, FLASHSIZE_BASE, set by init
     8 * 1024,             // Sector size, 8k
     16,                   // Align, 128 bit
+    mg_flash_read_xip,
     mg_stm32h5_write,
     mg_stm32h5_swap,
+    mg_stm32h5_init,
 };
 
 #define MG_FLASH_BASE 0x40022000          // Base address of the flash controller
@@ -14190,8 +14416,14 @@ static bool mg_stm32h5_write(void *addr, const void *buf, size_t len) {
   return ok;
 }
 
+// Fills the flash size, read from the chip
+static bool mg_stm32h5_init(struct mg_flash *flash) {
+  flash->size = flash_size();
+  return true;
+}
+
 bool mg_ota_begin(size_t new_firmware_size) {
-  s_mg_flash_stm32h5.size = flash_size();
+  mg_stm32h5_init(&s_mg_flash_stm32h5);
 #ifdef __ZEPHYR__
   *((uint32_t *)0xE000ED94) = 0;
   MG_DEBUG(("Jailbreak %s", *((uint32_t *)0xE000ED94) == 0 ? "successful" : "failed"));
@@ -14231,14 +14463,17 @@ struct mg_flash *mg_flash = &s_mg_flash_stm32h5;
 
 static bool mg_stm32h7_write(void *, const void *, size_t);
 static bool mg_stm32h7_swap(void);
+static bool mg_stm32h7_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_stm32h7 = {
     (void *) 0x08000000,  // Start
-    0,                    // Size, FLASH_SIZE_REG
+    0,                    // Size, FLASH_SIZE_REG, set by init
     128 * 1024,           // Sector size, 128k
     32,                   // Align, 256 bit
+    mg_flash_read_xip,
     mg_stm32h7_write,
     mg_stm32h7_swap,
+    mg_stm32h7_init,
 };
 
 #define FLASH_BASE1 0x52002000  // Base address for bank1
@@ -14424,8 +14659,14 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
   *(volatile uint32_t *) 0xe000ed0cU = 0x5fa0004U;  // NVIC_SystemReset()
 }
 
+// Fills the flash size, read from the chip
+static bool mg_stm32h7_init(struct mg_flash *flash) {
+  flash->size = flash_size();
+  return true;
+}
+
 bool mg_ota_begin(size_t new_firmware_size) {
-  s_mg_flash_stm32h7.size = flash_size();
+  mg_stm32h7_init(&s_mg_flash_stm32h7);
 #ifdef __ZEPHYR__
   *((uint32_t *) 0xE000ED94) = 0;
   MG_DEBUG(("Jailbreak %s", *((uint32_t *) 0xE000ED94) == 0 ? "ok" : "failed"));
@@ -16706,6 +16947,67 @@ bool mg_str_to_num(struct mg_str str, int base, void *val, size_t val_len) {
 
 
 
+// The clock lives in mg_micros(), mg_millis() is derived from it. Either one
+// can be replaced, see MG_ENABLE_CUSTOM_MICROS and MG_ENABLE_CUSTOM_MILLIS
+#if MG_ENABLE_CUSTOM_MICROS == 0
+uint64_t mg_micros(void) {
+#if MG_ARCH == MG_ARCH_ESP32
+  return (uint64_t) esp_timer_get_time();
+#elif MG_ENABLE_FREERTOS
+  return (uint64_t) xTaskGetTickCount() * portTICK_PERIOD_MS * 1000;
+#elif MG_ARCH == MG_ARCH_THREADX
+  return (uint64_t) tx_time_get() *
+         (1000 /* MS per SEC */ / TX_TIMER_TICKS_PER_SECOND) * 1000;
+#elif MG_ARCH == MG_ARCH_TIRTOS
+  return (uint64_t) Clock_getTicks() * 1000;
+#elif MG_ARCH == MG_ARCH_ZEPHYR
+  return k_ticks_to_us_floor64((uint64_t) k_uptime_ticks());
+#elif MG_ARCH == MG_ARCH_CMSIS_RTOS1
+  return (uint64_t) rt_time_get() * 1000;
+#elif MG_ARCH == MG_ARCH_CMSIS_RTOS2
+  return (uint64_t) ((osKernelGetTickCount() * 1000) / osKernelGetTickFreq()) *
+         1000;
+#elif MG_ARCH == MG_ARCH_RTTHREAD
+  return (uint64_t) ((rt_tick_get() * 1000) / RT_TICK_PER_SECOND) * 1000;
+#elif MG_ARCH == MG_ARCH_WIN32
+  return (uint64_t) GetTickCount() * 1000;
+#elif MG_ARCH == MG_ARCH_PICOSDK
+  return time_us_64();
+#elif MG_ARCH == MG_ARCH_CUBE
+  return (uint64_t) HAL_GetTick() * 1000;
+#elif MG_ARCH == MG_ARCH_UNIX && defined(__APPLE__)
+  // Apple CLOCK_MONOTONIC_RAW is equivalent to CLOCK_BOOTTIME on linux
+  // Apple CLOCK_UPTIME_RAW is equivalent to CLOCK_MONOTONIC_RAW on linux
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+#elif MG_ARCH == MG_ARCH_UNIX
+  struct timespec ts = {0, 0};
+  // See #1615 - prefer monotonic clock
+#if defined(CLOCK_MONOTONIC_RAW)
+  // Raw hardware-based time that is not subject to NTP adjustment
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+#elif defined(CLOCK_MONOTONIC)
+  // Affected by the incremental adjustments performed by adjtime and NTP
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+  // Affected by discontinuous jumps in the system time and by the incremental
+  // adjustments performed by adjtime and NTP
+  clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+  return ((uint64_t) ts.tv_sec * 1000000 + (uint64_t) ts.tv_nsec / 1000);
+#elif defined(ARDUINO)
+  return (uint64_t) micros();
+#else
+  return (uint64_t) time(NULL) * 1000000;
+#endif
+}
+#endif
+
+#if MG_ENABLE_CUSTOM_MILLIS == 0
+uint64_t mg_millis(void) {
+  return mg_micros() / 1000;
+}
+#endif
+
 void mg_timer_init(struct mg_timer **head, struct mg_timer *t, uint64_t ms,
                    unsigned flags, void (*fn)(void *), void *arg) {
   t->period_ms = ms, t->expire = 0;
@@ -17901,6 +18203,7 @@ int mg_aes_gcm_decrypt(unsigned char *output, const unsigned char *input,
 
 
 
+
 #if MG_TLS == MG_TLS_BUILTIN
 
 #ifndef MG_MAX_TLSOID_DEPTH
@@ -19066,25 +19369,26 @@ static bool mg_tls_send_cert_verify(struct mg_connection *c, bool is_client) {
     // EC certificate verify packet
     uint8_t verify[82] = {0x0f, 0x00, 0x00, 0x00, 0x04, 0x03, 0x00, 0x00};
     size_t sigsz, verifysz = 0;
-    int adj1, adj2;
+    size_t n1, n2, z1, z2;
     uint8_t sig[64] = {0};
+    uint8_t *p1 = sig, *p2 = sig + 32;
     if (mg_p256_sign(tls->ec_key, hash, sizeof(hash), sig) != 1) {
       mg_error(c, "P-256 sign");
       return false;
     }
-    adj1 = sig[0] == 0 && !(sig[1] & 0x80) ? -1 : !!(sig[0] & 0x80);
-    adj2 = sig[32] == 0 && !(sig[33] & 0x80) ? -1 : !!(sig[32] & 0x80);
+    for (n1 = 32; n1 > 1 && p1[0] == 0 && !(p1[1] & 0x80); n1--) p1++;
+    for (n2 = 32; n2 > 1 && p2[0] == 0 && !(p2[1] & 0x80); n2--) p2++;
+    z1 = (p1[0] & 0x80) ? 1 : 0;
+    z2 = (p2[0] & 0x80) ? 1 : 0;
     verify[8] = 0x30;  // ASN.1 SEQUENCE
-    verify[9] = (uint8_t) (68 + adj1 + adj2);
+    verify[9] = (uint8_t) (4 + n1 + z1 + n2 + z2);
     verify[10] = 0x02;  // ASN.1 INTEGER
-    verify[11] = (uint8_t) (32 + adj1);
-    memmove(verify + (size_t) (12 + (adj1 > 0)), sig + (size_t) (adj1 < 0),
-            (size_t) (32 - (adj1 < 0)));
-    verify[12 + 32 + adj1] = 0x02;  // ASN.1 INTEGER
-    verify[13 + 32 + adj1] = (uint8_t) (32 + adj2);
-    memmove(verify + (size_t) (14 + 32 + adj1 + (adj2 > 0)),
-            sig + (size_t) (32 + (adj2 < 0)), (size_t) (32 - (adj2 < 0)));
-    sigsz = (size_t) (70 + adj1 + adj2);
+    verify[11] = (uint8_t) (n1 + z1);
+    memmove(verify + 12 + z1, p1, n1);
+    verify[12 + n1 + z1] = 0x02;  // ASN.1 INTEGER
+    verify[13 + n1 + z1] = (uint8_t) (n2 + z2);
+    memmove(verify + 14 + n1 + z1 + z2, p2, n2);
+    sigsz = 6 + n1 + z1 + n2 + z2;
     verifysz = 8U + sigsz;
     verify[3] = (uint8_t) (sigsz + 4);
     verify[7] = (uint8_t) sigsz;
@@ -29863,67 +30167,6 @@ bool mg_path_is_sane(const struct mg_str path) {
   return true;
 }
 
-// The clock lives in mg_micros(), mg_millis() is derived from it. Either one
-// can be replaced, see MG_ENABLE_CUSTOM_MICROS and MG_ENABLE_CUSTOM_MILLIS
-#if MG_ENABLE_CUSTOM_MICROS == 0
-uint64_t mg_micros(void) {
-#if MG_ARCH == MG_ARCH_ESP32
-  return (uint64_t) esp_timer_get_time();
-#elif MG_ENABLE_FREERTOS
-  return (uint64_t) xTaskGetTickCount() * portTICK_PERIOD_MS * 1000;
-#elif MG_ARCH == MG_ARCH_THREADX
-  return (uint64_t) tx_time_get() *
-         (1000 /* MS per SEC */ / TX_TIMER_TICKS_PER_SECOND) * 1000;
-#elif MG_ARCH == MG_ARCH_TIRTOS
-  return (uint64_t) Clock_getTicks() * 1000;
-#elif MG_ARCH == MG_ARCH_ZEPHYR
-  return k_ticks_to_us_floor64((uint64_t) k_uptime_ticks());
-#elif MG_ARCH == MG_ARCH_CMSIS_RTOS1
-  return (uint64_t) rt_time_get() * 1000;
-#elif MG_ARCH == MG_ARCH_CMSIS_RTOS2
-  return (uint64_t) ((osKernelGetTickCount() * 1000) / osKernelGetTickFreq()) *
-         1000;
-#elif MG_ARCH == MG_ARCH_RTTHREAD
-  return (uint64_t) ((rt_tick_get() * 1000) / RT_TICK_PER_SECOND) * 1000;
-#elif MG_ARCH == MG_ARCH_WIN32
-  return (uint64_t) GetTickCount() * 1000;
-#elif MG_ARCH == MG_ARCH_PICOSDK
-  return time_us_64();
-#elif MG_ARCH == MG_ARCH_CUBE
-  return (uint64_t) HAL_GetTick() * 1000;
-#elif MG_ARCH == MG_ARCH_UNIX && defined(__APPLE__)
-  // Apple CLOCK_MONOTONIC_RAW is equivalent to CLOCK_BOOTTIME on linux
-  // Apple CLOCK_UPTIME_RAW is equivalent to CLOCK_MONOTONIC_RAW on linux
-  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
-#elif MG_ARCH == MG_ARCH_UNIX
-  struct timespec ts = {0, 0};
-  // See #1615 - prefer monotonic clock
-#if defined(CLOCK_MONOTONIC_RAW)
-  // Raw hardware-based time that is not subject to NTP adjustment
-  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
-#elif defined(CLOCK_MONOTONIC)
-  // Affected by the incremental adjustments performed by adjtime and NTP
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-#else
-  // Affected by discontinuous jumps in the system time and by the incremental
-  // adjustments performed by adjtime and NTP
-  clock_gettime(CLOCK_REALTIME, &ts);
-#endif
-  return ((uint64_t) ts.tv_sec * 1000000 + (uint64_t) ts.tv_nsec / 1000);
-#elif defined(ARDUINO)
-  return (uint64_t) micros();
-#else
-  return (uint64_t) time(NULL) * 1000000;
-#endif
-}
-#endif
-
-#if MG_ENABLE_CUSTOM_MILLIS == 0
-uint64_t mg_millis(void) {
-  return mg_micros() / 1000;
-}
-#endif
-
 // network format equates big endian order
 uint16_t mg_ntohs(uint16_t net) {
   return MG_LOAD_BE16(&net);
@@ -30177,7 +30420,7 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
       struct mg_ws_message m;
       size_t len;
       uint8_t final, op;
-      if (msk == c->is_client) {
+      if (msk == (bool) c->is_client) {
         mg_error(c, c->is_client ? "masked WS server frame"
                                  : "unmasked WS client frame");
         return;
@@ -31799,7 +32042,7 @@ static bool cyw_spi_write(unsigned int f, uint32_t addr, void *data,
                           uint16_t len) {
   struct mg_tcpip_driver_cyw_data *d =
       (struct mg_tcpip_driver_cyw_data *) s_ifp->driver_data;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->bus;
+  struct mg_spi *s = (struct mg_spi *) d->bus;
   uint32_t hdr = CYW_SPID_WR | CYW_SPID_INC | CYW_SPID_FUNC(f) |
                  CYW_SPID_ADDR(addr) | CYW_SPID_LEN(len);  // gSPI header
   // TODO(scaprile): check spin in between and timeout values, return false
@@ -31829,7 +32072,7 @@ static void cyw_spi_read(unsigned int f, uint32_t addr, void *data,
                          uint16_t len) {
   struct mg_tcpip_driver_cyw_data *d =
       (struct mg_tcpip_driver_cyw_data *) s_ifp->driver_data;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->bus;
+  struct mg_spi *s = (struct mg_spi *) d->bus;
   uint32_t padding =
       f == CYW_SPID_FUNC_CHIP
           ? 4
@@ -32295,6 +32538,7 @@ static bool mg_tcpip_driver_imxrt_init(struct mg_tcpip_if *ifp) {
   ENET->MSCR = (1 << 8) | ((cr & 0x3f) << 1);  // HOLDTIME 2 clks
   struct mg_phy phy = {enet_read_phy, enet_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_LEDS_ACTIVE_HIGH); // MAC clocks PHY  
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   // Select RMII mode, 100M, keep CRC, set max rx length, disable loop
   ENET->RCR = (1518 << 16) | MG_BIT(8) | MG_BIT(2);
   // ENET->RCR |= MG_BIT(3);     // Receive all
@@ -33135,7 +33379,8 @@ static bool mg_tcpip_driver_netc_init(struct mg_tcpip_if *ifp) {
   NETC_EMDIO_PCI->CMD |= MG_BIT(2) | MG_BIT(1);  // BUS_MASTER_EN, MEM_ACCESS
   NETC_EMDIO->EMDIO_CFG =
       ((mdc_cr & 0x1ffU) << 7) | MG_BIT(2);  // MDIO_CLK_DIV, MDIO_HOLD
-  mg_phy_init(&phy, d->phy_addr, 0);
+  mg_phy_init(&phy, d->phy_addr, MG_PHY_RGMII);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   // Initialize ENETC1 PSI0 and port
   NETC_ENETC1_PCI->CMD |= MG_BIT(2) | MG_BIT(1);  // BUS_MASTER_EN, MEM_ACCESS
@@ -33639,20 +33884,22 @@ bool __attribute__((weak)) mg_wifi_ap_stop(void) {
 
 
 
-enum {                  // ID1  ID2
-  MG_PHY_KSZ8x = 0x22,  // 0022 156x - KSZ8081RNB, KSZ8091RNB
-  MG_PHY_DP83x = 0x2000,
-  MG_PHY_DP83867 = 0xa231,  // 2000 a231 - TI DP83867I
-  MG_PHY_DP83825 = 0xa140,  // 2000 a140 - TI DP83825I
-  MG_PHY_DP83848 = 0x5ca2,  // 2000 5ca2 - TI DP83848I
-  MG_PHY_LAN87x = 0x7,      // 0007 c0fx - LAN8720
-  MG_PHY_RTL82x = 0x1c,
-  MG_PHY_RTL8201 = 0xc816,  // 001c c816 - RTL8201F
-  MG_PHY_RTL8211 = 0xc916,  // 001c c916 - RTL8211F
-  MG_PHY_ICS1894x = 0x15,
+enum {                        // ID1  ID2
+  MG_PHY_KSZ8x = 0x22,        // 0022 156x - KSZ8081RNB, KSZ8091RNB
+  MG_PHY_DP83x = 0x2000,      //
+  MG_PHY_DP83867 = 0xa231,    // 2000 a231 - TI DP83867I
+  MG_PHY_DP83825 = 0xa140,    // 2000 a140 - TI DP83825I
+  MG_PHY_DP83848 = 0x5ca2,    // 2000 5ca2 - TI DP83848I
+  MG_PHY_LANxVSCx = 0x7,      // 0007 xxxx | cxxx: SMSC | 0xxx: Vitesse
+  MG_PHY_LAN87x = 0xc0f0,     // 0007 c0fx - LAN8720
+  MG_PHY_VSC8531 = 0x0572,    // 0007 0572 - VSC8531-02
+  MG_PHY_RTL82x = 0x1c,       //
+  MG_PHY_RTL8201 = 0xc816,    // 001c c816 - RTL8201F
+  MG_PHY_RTL8211 = 0xc916,    // 001c c916 - RTL8211F
+  MG_PHY_ICS1894x = 0x15,     //
   MG_PHY_ICS189432 = 0xf450,  // 0015 f450 - ICS1894
-  MG_PHY_YT85x = 0x4f51,
-  MG_PHY_YT8531 = 0xe91a  // 4f51 e91a - Motorcomm YT8531
+  MG_PHY_YT85x = 0x4f51,      //
+  MG_PHY_YT8531 = 0xe91a      // 4f51 e91a - Motorcomm YT8531
 };
 
 enum {
@@ -33671,45 +33918,44 @@ enum {
   MG_PHY_RTL8201_REG_RMSR = 16,   // in page 7
   MG_PHY_RTL8211_REG_PHYSR = 26,  // in page a43
   MG_PHY_ICS189432_REG_POLL = 17,
+  MG_PHY_VSC8531_REG_DACS = 28,
   MG_PHY_YT8531_REG_PHYSTS = 17,
   MG_PHY_YT8531_REG_EXT_ADDR = 30,
   MG_PHY_YT8531_REG_EXT_DATA = 31
 };
 
+// clang-format off
 static const char *mg_phy_id_to_str(uint16_t id1, uint16_t id2) {
   switch (id1) {
     case MG_PHY_DP83x:
       switch (id2) {
-        case MG_PHY_DP83867:
-          return "DP83867";
-        case MG_PHY_DP83848:
-          return "DP83848";
-        case MG_PHY_DP83825:
-          return "DP83825";
-        default:
-          return "DP83x";
+        case MG_PHY_DP83867: return "DP83867";
+        case MG_PHY_DP83848: return "DP83848";
+        case MG_PHY_DP83825: return "DP83825";
+        default: return "DP83x";
       }
-    case MG_PHY_KSZ8x:
-      return "KSZ8x";
-    case MG_PHY_LAN87x:
-      return "LAN87x";
+    case MG_PHY_KSZ8x: return "KSZ8x";
+    case MG_PHY_LANxVSCx:
+      switch (id2) {
+        case MG_PHY_VSC8531: return "VSC8531";
+        default:
+          if ((id2 & 0xFFF0) == MG_PHY_LAN87x) return "LAN87x";
+      }
+      break;
     case MG_PHY_RTL82x:
       switch (id2) {
-        case MG_PHY_RTL8201:
-          return "RTL8201";
-        case MG_PHY_RTL8211:
-          return "RTL8211";
-        default:
-          return "RTL82x";
+        case MG_PHY_RTL8201: return "RTL8201";
+        case MG_PHY_RTL8211: return "RTL8211";
+        default: return "RTL82x";
       }
-    case MG_PHY_ICS1894x:
-      return "ICS1894x";
+    case MG_PHY_ICS1894x: return "ICS1894x";
     case MG_PHY_YT85x:
       return id2 == MG_PHY_YT8531 ? "YT8531" : "YT85x";
-    default:
-      return "unknown";
+    default: break;
   }
+  return "unknown";
 }
+// clang-format on
 
 void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
   uint16_t id1, id2;
@@ -33721,29 +33967,29 @@ void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
   id2 = phy->read_reg(phy_addr, MG_PHY_REG_ID2);
   MG_INFO(("PHY ID: %#04x %#04x (%s)", id1, id2, mg_phy_id_to_str(id1, id2)));
 
-  if (id1 == MG_PHY_YT85x && id2 == MG_PHY_YT8531) {
-    uint16_t value;
-    // TODO (robertc2000): Autonegotiation remains disabled after PHY is reset
-    // We temporarily force enabling autoneg, until a workaround is found.
-    phy->write_reg(phy_addr, MG_PHY_REG_BCR, MG_BIT(12));
-    phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_ADDR, 0xa003);
-    value = phy->read_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA);
-    value &= (uint16_t) ~(MG_BIT(3) | MG_BIT(2) | MG_BIT(1) | MG_BIT(0));
-    phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA,
-                   (uint16_t) (value | MG_BIT(1)));  // TXDLY: 2 * 150 ps
-  }
-
-  if (id1 == MG_PHY_DP83x && id2 == MG_PHY_DP83867) {
-    phy->write_reg(phy_addr, 0x0d, 0x1f);  // write 0x10d to IO_MUX_CFG (0x0170)
-    phy->write_reg(phy_addr, 0x0e, 0x170);
-    phy->write_reg(phy_addr, 0x0d, 0x401f);
-    phy->write_reg(phy_addr, 0x0e, 0x10d);
-  }
-
-  if (config & MG_PHY_CLOCKS_MAC) {
+  if (config & MG_PHY_RGMII) {
+    if (id1 == MG_PHY_YT85x && id2 == MG_PHY_YT8531) {
+      // assume PHY has been hardware strapped properly
+#if 0
+      uint16_t value;
+      phy->write_reg(phy_addr, MG_PHY_REG_BCR, MG_BIT(12));
+      phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_ADDR, 0xa003);
+      value = phy->read_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA);
+      value &= (uint16_t) ~(MG_BIT(3) | MG_BIT(2) | MG_BIT(1) | MG_BIT(0));
+      phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA,
+                     (uint16_t) (value | MG_BIT(1)));  // TXDLY: 2 * 150 ps
+#endif
+    } else if (id1 == MG_PHY_DP83x && id2 == MG_PHY_DP83867) {
+      phy->write_reg(phy_addr, 0x0d,
+                     0x1f);  // write 0x10d to IO_MUX_CFG (0x0170)
+      phy->write_reg(phy_addr, 0x0e, 0x170);
+      phy->write_reg(phy_addr, 0x0d, 0x401f);
+      phy->write_reg(phy_addr, 0x0e, 0x10d);
+    }
+  } else if (config & MG_PHY_CLOCKS_MAC) {  // RMII
     // Use PHY crystal oscillator (preserve defaults)
     // nothing to do
-  } else {  // MAC clocks PHY, PHY has no xtal
+  } else {  // RMII, MAC clocks PHY, PHY has no xtal.
     // Enable 50 MHz external ref clock at XI (preserve defaults)
     if (id1 == MG_PHY_DP83x && id2 != MG_PHY_DP83867 && id2 != MG_PHY_DP83848) {
       phy->write_reg(phy_addr, MG_PHY_DP83x_REG_RCSR, MG_BIT(7) | MG_BIT(0));
@@ -33756,7 +34002,7 @@ void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
       // now do clock stuff
       phy->write_reg(phy_addr, MG_PHY_KSZ8x_REG_PC2R,
                      (uint16_t) (MG_BIT(15) | MG_BIT(8) | MG_BIT(7)));
-    } else if (id1 == MG_PHY_LAN87x) {
+    } else if (id1 == MG_PHY_LANxVSCx && (id2 & 0xFFF0) == MG_PHY_LAN87x) {
       // nothing to do
     } else if (id1 == MG_PHY_RTL82x && id2 == MG_PHY_RTL8201) {
       // assume PHY has been hardware strapped properly
@@ -33802,10 +34048,19 @@ bool mg_phy_up(struct mg_phy *phy, uint8_t phy_addr, bool *full_duplex,
       uint16_t pc1r = phy->read_reg(phy_addr, MG_PHY_KSZ8x_REG_PC1R);
       *full_duplex = pc1r & MG_BIT(2);
       *speed = (pc1r & 3) == 1 ? MG_PHY_SPEED_10M : MG_PHY_SPEED_100M;
-    } else if (id1 == MG_PHY_LAN87x) {
-      uint16_t scsr = phy->read_reg(phy_addr, MG_PHY_LAN87x_REG_SCSR);
-      *full_duplex = scsr & MG_BIT(4);
-      *speed = (scsr & MG_BIT(3)) ? MG_PHY_SPEED_100M : MG_PHY_SPEED_10M;
+    } else if (id1 == MG_PHY_LANxVSCx) {
+      uint16_t id2 = phy->read_reg(phy_addr, MG_PHY_REG_ID2);
+      if (id2 == MG_PHY_VSC8531) {
+        uint16_t dacs = phy->read_reg(phy_addr, MG_PHY_VSC8531_REG_DACS);
+        *full_duplex = dacs & MG_BIT(5);
+        *speed = (dacs & MG_BIT(4))   ? MG_PHY_SPEED_1000M
+                 : (dacs & MG_BIT(3)) ? MG_PHY_SPEED_100M
+                                      : MG_PHY_SPEED_10M;
+      } else {
+        uint16_t scsr = phy->read_reg(phy_addr, MG_PHY_LAN87x_REG_SCSR);
+        *full_duplex = scsr & MG_BIT(4);
+        *speed = (scsr & MG_BIT(3)) ? MG_PHY_SPEED_100M : MG_PHY_SPEED_10M;
+      }
     } else if (id1 == MG_PHY_RTL82x) {
       uint16_t id2 = phy->read_reg(phy_addr, MG_PHY_REG_ID2);
       if (id2 == MG_PHY_RTL8211) {
@@ -34203,6 +34458,7 @@ static bool mg_tcpip_driver_ra_init(struct mg_tcpip_if *ifp) {
   MG_DEBUG(("PHY addr: %d, smispin: %d", d->phy_addr, s_smispin));
   struct mg_phy phy = {raeth_read_phy, raeth_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   // Select RMII mode,
   ETHERC->ECMR = MG_BIT(2) | MG_BIT(1);  // 100M, Full-duplex, CRC
@@ -34515,11 +34771,9 @@ static void mgi_radio_frame_header(uint8_t *frame, uint16_t dst, uint16_t src,
   frame[MGI_RADIO_HDR_LEN] = type, frame[MGI_RADIO_HDR_LEN + 1] = burst;
 }
 
-// Hand a radio frame to the hardware. The interface's fn sees it first
+// Hand a radio frame to the hardware.
 static bool mgi_radio_send(struct mg_radio_node *node, const void *frame,
                            size_t len) {
-  struct mg_str s = mg_str_n((const char *) frame, len);
-  mg_tcpip_call(node->ifp, MG_TCPIP_EV_PHY_TX, &s);
   return node->hw_tx(node->ifp, frame, len) == len;
 }
 
@@ -34636,7 +34890,7 @@ static int mgi_radio_data_receive(struct mg_radio_node *node,
          "past deadline",
          node->lan == NULL ? "Node" : "Bridge", index, last,
          (unsigned) node->rx_expected >> 4, node->rx_expected & 15U,
-         (unsigned) chunk, (long long) (now - node->deadline)));
+         (unsigned) chunk, (int64_t) (now - node->deadline)));
     node->rx_expected = 0xff;
     return -1;
   }
@@ -34739,7 +34993,7 @@ static void mgi_radio_bridge_rx(uint64_t now, struct mg_radio_node *b,
          "turn of %04x, %lld us past deadline",
          frame[MGI_FRAME_HDR_LEN - 1] >> 4U, frame[MGI_FRAME_HDR_LEN - 1] & 15U,
          src, b->phase, b->current == NULL ? 0 : b->current->radio_address,
-         (long long) (now - b->deadline)));
+         (int64_t) (now - b->deadline)));
     return;
   }
   if (len != MGI_JOIN_UP_LEN || command != MGI_JOIN_UP ||
@@ -34975,7 +35229,12 @@ bool mg_radio_init(struct mg_tcpip_if *ifp,
   mg_queue_init(&node->tx, node->tx_buf, sizeof(node->tx_buf));
   mg_queue_init(&node->frames, node->frames_buf, sizeof(node->frames_buf));
   ifp->driver_data = node;
-  if (hw_init(ifp, node->radio_address)) return true;
+  if (hw_init(ifp, node->radio_address)) {
+    MG_INFO(("Radio %s, channel %d, network %#lx, address %#04x",
+             MG_RADIO == MG_RADIO_BLE ? "BLE" : "802.15.4", MG_RADIO_CHANNEL,
+             (unsigned long) MG_RADIO_NETWORK, node->radio_address));
+    return true;
+  }
   ifp->driver_data = NULL;
   mg_free(node);
   return false;
@@ -35040,12 +35299,10 @@ bool mg_radio_poll(struct mg_tcpip_if *ifp, bool s1) {
   while (node->rx_len == 0 &&
          (len = mg_queue_next(&node->frames, &record)) != 0) {
     if (len > MGI_RX_STAMP_LEN) {
-      struct mg_str s =
-          mg_str_n(record + MGI_RX_STAMP_LEN, len - MGI_RX_STAMP_LEN);
       uint64_t arrived;
       memcpy(&arrived, record, MGI_RX_STAMP_LEN);
-      mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_RX, &s);
-      mgi_radio_input(node, arrived, s.buf, s.len);
+      mgi_radio_input(node, arrived, record + MGI_RX_STAMP_LEN,
+                      len - MGI_RX_STAMP_LEN);
     }
     mg_queue_del(&node->frames, len);
   }
@@ -35129,6 +35386,7 @@ static bool mg_tcpip_driver_rw612_init(struct mg_tcpip_if *ifp) {
   ENET->MSCR = ((d->mdc_cr & 0x3f) << 1) | ((d->mdc_holdtime & 7) << 8);
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, d->phy_addr, 0);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   ENET->ECR |= MG_BIT(0);  // reset ETH
 
   // initialize descriptors
@@ -35855,6 +36113,7 @@ static bool mg_tcpip_driver_same54_init(struct mg_tcpip_if *ifp) {
 
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, d->phy_addr, 0);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   for (int i = 0; i < ETH_DESC_CNT; i++) {   // Init TX descriptors
     s_txdesc[i][0] = (uint32_t) s_txbuf[i];  // Point to data buffer
@@ -36601,7 +36860,7 @@ static size_t st67w6_spi_poll(uint8_t *write, uint8_t *read) {
   struct mg_tcpip_driver_st67w6_data *d =
       (struct mg_tcpip_driver_st67w6_data *) s_ifp->driver_data;
   struct spi_hdr *th, *rh = (struct spi_hdr *) read;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->spi;
+  struct mg_spi *s = (struct mg_spi *) d->spi;
   size_t padded;
   unsigned int times;
 
@@ -36833,6 +37092,7 @@ static bool mg_tcpip_driver_stm32f_init(struct mg_tcpip_if *ifp) {
   ETH->MACFFR = MG_BIT(10);             // Perfect filtering
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   ETH->DMARDLAR = (uint32_t) (uintptr_t) s_rxdesc;  // RX descriptors
   ETH->DMATDLAR = (uint32_t) (uintptr_t) s_txdesc;  // RX descriptors
   ETH->DMAIER = MG_BIT(6) | MG_BIT(16);             // RIE, NISE
@@ -37142,6 +37402,7 @@ static bool mg_tcpip_driver_stm32h_init(struct mg_tcpip_if *ifp) {
 #endif
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, phy_addr, phy_conf);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   ETH->DMACRDLAR =
       (uint32_t) (uintptr_t) s_rxdesc;  // RX descriptors start address
   ETH->DMACRDRLR = ETH_DESC_CNT - 1;    // ring length
@@ -37690,6 +37951,7 @@ static bool mg_tcpip_driver_tms570_init(struct mg_tcpip_if *ifp) {
   while (delay-- != 0) (void) 0;
   struct mg_phy phy = {emac_read_phy, emac_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   uint32_t channel;
   for (channel = 0; channel < 8; channel++) {
     EMAC->MACINDEX = channel;
@@ -39232,7 +39494,7 @@ struct mg_tcpip_driver mg_tcpip_driver_usb_rp = {mgi_usb_rp_init, mg_usb_tx,
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_W5100) && MG_ENABLE_DRIVER_W5100
 
-static void w5100_txn(struct mg_tcpip_spi *s, uint16_t addr, bool wr, void *buf,
+static void w5100_txn(struct mg_spi *s, uint16_t addr, bool wr, void *buf,
                       size_t len) {
   uint8_t control = wr ? 0xF0 : 0x0F;
   uint8_t cmd[] = {control, (uint8_t) (addr >> 8), (uint8_t) (addr & 255)};
@@ -39244,16 +39506,16 @@ static void w5100_txn(struct mg_tcpip_spi *s, uint16_t addr, bool wr, void *buf,
 }
 
 // clang-format off
-static  void w5100_wn(struct mg_tcpip_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, true, buf, len); }
-static  void w5100_w1(struct mg_tcpip_spi *s, uint16_t addr, uint8_t val) { w5100_wn(s, addr, &val, 1); }
-static  void w5100_w2(struct mg_tcpip_spi *s, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5100_wn(s, addr, buf, sizeof(buf)); }
-static  void w5100_rn(struct mg_tcpip_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, false, buf, len); }
-static  uint8_t w5100_r1(struct mg_tcpip_spi *s, uint16_t addr) { uint8_t r = 0; w5100_rn(s, addr, &r, 1); return r; }
-static  uint16_t w5100_r2(struct mg_tcpip_spi *s, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5100_rn(s, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
+static  void w5100_wn(struct mg_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, true, buf, len); }
+static  void w5100_w1(struct mg_spi *s, uint16_t addr, uint8_t val) { w5100_wn(s, addr, &val, 1); }
+static  void w5100_w2(struct mg_spi *s, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5100_wn(s, addr, buf, sizeof(buf)); }
+static  void w5100_rn(struct mg_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, false, buf, len); }
+static  uint8_t w5100_r1(struct mg_spi *s, uint16_t addr) { uint8_t r = 0; w5100_rn(s, addr, &r, 1); return r; }
+static  uint16_t w5100_r2(struct mg_spi *s, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5100_rn(s, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
 // clang-format on
 
 static size_t w5100_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t r = 0, n = 0, len = (uint16_t) buflen, n2;  // Read recv len
   while ((n2 = w5100_r2(s, 0x426)) > n) n = n2;        // Until it is stable
   if (n > 0) {
@@ -39279,7 +39541,7 @@ static size_t w5100_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
 
 static size_t w5100_tx(const void *buf, size_t buflen,
                        struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t i, n = 0, ptr = 0, len = (uint16_t) buflen;
   while (n < len) n = w5100_r2(s, 0x420);  // Wait for space
   ptr = w5100_r2(s, 0x424);                // Get write pointer
@@ -39307,7 +39569,7 @@ static size_t w5100_tx(const void *buf, size_t buflen,
 }
 
 static bool w5100_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   s->end(s->spi);
   w5100_w1(s, 0, 0x80);               // Reset chip: CR -> 0x80
   w5100_w1(s, 0x72, 0x53);            // CR PHYLCKR -> unlock PHY
@@ -39323,7 +39585,7 @@ static bool w5100_init(struct mg_tcpip_if *ifp) {
 }
 
 static bool w5100_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_spi *spi = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *spi = (struct mg_spi *) ifp->driver_data;
   return s1 ? w5100_r1(spi, 0x3c /* PHYSR */) & 1
             : false;  // Bit 0 of PHYSR is LNK (0 - down, 1 - up)
 }
@@ -39341,7 +39603,7 @@ struct mg_tcpip_driver mg_tcpip_driver_w5100 = {w5100_init, w5100_tx, w5100_rx,
 
 enum { W5500_CR = 0, W5500_S0 = 1, W5500_TX0 = 2, W5500_RX0 = 3 };
 
-static void w5500_txn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr,
+static void w5500_txn(struct mg_spi *s, uint8_t block, uint16_t addr,
                       bool wr, void *buf, size_t len) {
   uint8_t cmd[] = {(uint8_t) (addr >> 8), (uint8_t) (addr & 255),
                    (uint8_t) ((block << 3) | (wr ? 4 : 0))};
@@ -39353,16 +39615,16 @@ static void w5500_txn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr,
 }
 
 // clang-format off
-static  void w5500_wn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, true, buf, len); }
-static  void w5500_w1(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, uint8_t val) { w5500_wn(s, block, addr, &val, 1); }
-static  void w5500_w2(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5500_wn(s, block, addr, buf, sizeof(buf)); }
-static  void w5500_rn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, false, buf, len); }
-static  uint8_t w5500_r1(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr) { uint8_t r = 0; w5500_rn(s, block, addr, &r, 1); return r; }
-static  uint16_t w5500_r2(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5500_rn(s, block, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
+static  void w5500_wn(struct mg_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, true, buf, len); }
+static  void w5500_w1(struct mg_spi *s, uint8_t block, uint16_t addr, uint8_t val) { w5500_wn(s, block, addr, &val, 1); }
+static  void w5500_w2(struct mg_spi *s, uint8_t block, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5500_wn(s, block, addr, buf, sizeof(buf)); }
+static  void w5500_rn(struct mg_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, false, buf, len); }
+static  uint8_t w5500_r1(struct mg_spi *s, uint8_t block, uint16_t addr) { uint8_t r = 0; w5500_rn(s, block, addr, &r, 1); return r; }
+static  uint16_t w5500_r2(struct mg_spi *s, uint8_t block, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5500_rn(s, block, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
 // clang-format on
 
 static size_t w5500_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t r = 0, n = 0, len = (uint16_t) buflen, n2;     // Read recv len
   while ((n2 = w5500_r2(s, W5500_S0, 0x26)) > n) n = n2;  // Until it is stable
   // printf("RSR: %d\n", (int) n);
@@ -39382,7 +39644,7 @@ static size_t w5500_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
 
 static size_t w5500_tx(const void *buf, size_t buflen,
                        struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t i, ptr, n = 0, len = (uint16_t) buflen;
   while (n < len) n = w5500_r2(s, W5500_S0, 0x20);      // Wait for space
   ptr = w5500_r2(s, W5500_S0, 0x24);                    // Get write pointer
@@ -39401,7 +39663,7 @@ static size_t w5500_tx(const void *buf, size_t buflen,
 }
 
 static bool w5500_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   s->end(s->spi);
   w5500_w1(s, W5500_CR, 0, 0x80);     // Reset chip: CR -> 0x80
   w5500_w1(s, W5500_CR, 0x2e, 0);     // CR PHYCFGR -> reset
@@ -39415,7 +39677,7 @@ static bool w5500_init(struct mg_tcpip_if *ifp) {
 }
 
 static bool w5500_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_spi *spi = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *spi = (struct mg_spi *) ifp->driver_data;
   return s1 ? w5500_r1(spi, W5500_CR, 0x2e /* PHYCFGR */) & 1
             : false;  // Bit 0 of PHYCFGR is LNK (0 - down, 1 - up)
 }
@@ -39518,6 +39780,7 @@ static bool mg_tcpip_driver_xmc_init(struct mg_tcpip_if *ifp) {
   // init phy
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   // configure MAC: DO, DM, FES, TC
   ETH0->MAC_CONFIGURATION = MG_BIT(13) | MG_BIT(11) | MG_BIT(14) | MG_BIT(24);
@@ -39823,7 +40086,8 @@ static bool mg_tcpip_driver_xmc7_init(struct mg_tcpip_if *ifp) {
 
   // init phy
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
-  mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_phy_init(&phy, d->phy_addr, MG_PHY_RGMII);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   (void) d;
   return true;

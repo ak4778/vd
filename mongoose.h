@@ -1807,6 +1807,33 @@ void mg_log_set_fn(mg_pfn_t fn, void *param);
 
 
 
+// Return microseconds since boot. Never goes backwards.
+// To define your own implementation, set MG_ENABLE_CUSTOM_MICROS=1
+uint64_t mg_micros(void);
+
+// Return milliseconds since boot. Never goes backwards. Calls mg_micros().
+// To define your own implementation, set MG_ENABLE_CUSTOM_MILLIS=1
+// Deprecated: use mg_micros() instead.
+uint64_t mg_millis(void);
+
+// Checks whether a periodic deadline has expired.
+//
+// Returns:
+//   True when the timer has fired; false otherwise.
+// Example:
+//   uint64_t timer = 0;
+//   if (mg_timer_expired(&timer, 1000, mg_millis())) {
+//     MG_INFO(("every second"));
+//   }
+// Full examples:
+//   tutorials/mqtt/mqtt-client
+// Related APIs:
+//   mg_millis(), mg_now()
+// Notes:
+//   Initialise *expiration to 0 before first use. On expiry, this function
+//   advances *expiration by period and handles time wrap-around.
+bool mg_timer_expired(uint64_t *expiration, uint64_t period, uint64_t now);
+
 struct mg_timer {
   uint64_t period_ms;          // Timer period in milliseconds
   uint64_t expire;             // Expiration timestamp in milliseconds
@@ -1926,6 +1953,8 @@ struct dirent {
 };
 
 typedef struct mg_lfs_fd DIR;
+
+bool mg_lfs_init(size_t size);
 #endif
 
 
@@ -3475,20 +3504,12 @@ size_t mg_ws_wrap(struct mg_connection *, size_t len, int op);
 size_t mg_ws_printf(struct mg_connection *c, int op, const char *fmt, ...);
 size_t mg_ws_vprintf(struct mg_connection *c, int op, const char *fmt,
                      va_list *);
-// Time / SNTP functions
+// SNTP functions
 
 
 
 
 
-// Return microseconds since boot. Never goes backwards.
-// To define your own implementation, set MG_ENABLE_CUSTOM_MICROS=1
-uint64_t mg_micros(void);
-
-// Return milliseconds since boot. Never goes backwards. Calls mg_micros().
-// To define your own implementation, set MG_ENABLE_CUSTOM_MILLIS=1
-// Deprecated: use mg_micros() instead.
-uint64_t mg_millis(void);
 
 // Boot timestamp in ms since Epoch. 0 until the first successful SNTP sync;
 // updated automatically by mg_sntp_connect() on each successful response.
@@ -3497,24 +3518,6 @@ extern uint64_t mg_boot_timestamp_ms;
 // Return milliseconds since Epoch: mg_millis() + mg_boot_timestamp_ms.
 // Until a successful SNTP request completes, this is identical to mg_millis().
 uint64_t mg_now(void);
-
-// Checks whether a periodic deadline has expired.
-//
-// Returns:
-//   True when the timer has fired; false otherwise.
-// Example:
-//   uint64_t timer = 0;
-//   if (mg_timer_expired(&timer, 1000, mg_millis())) {
-//     MG_INFO(("every second"));
-//   }
-// Full examples:
-//   tutorials/mqtt/mqtt-client
-// Related APIs:
-//   mg_millis(), mg_now()
-// Notes:
-//   Initialise *expiration to 0 before first use. On expiry, this function
-//   advances *expiration by period and handles time wrap-around.
-bool mg_timer_expired(uint64_t *expiration, uint64_t period, uint64_t now);
 
 // Connect to an SNTP server and send a time request.
 // `url` defaults to "udp://time.google.com:123" when NULL.
@@ -4279,6 +4282,13 @@ bool mg_ota_write(const void *buf, size_t len);
 // Ends the OTA process and commits the written firmware.
 bool mg_ota_end(void);
 
+// Same as above, for a given flash. OTA backends use these to implement
+// mg_ota_begin(), mg_ota_write() and mg_ota_end()
+struct mg_flash;
+bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash);
+bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash);
+bool mg_ota_flash_end(struct mg_flash *flash);
+
 // Push-based OTA: mg_http_stream_body() callback that flashes the request
 //
 // ```c
@@ -4637,25 +4647,67 @@ void mg_mdash_free(struct mg_mgr *);
 
 
 
-#if (MG_OTA != MG_OTA_NONE && MG_OTA != MG_OTA_CUSTOM) || MG_ENABLE_LFS
+// SPI bus abstraction for SPI-attached chips, e.g. W5500 or SPI flash, see
+// mg_spi_flash_init(). Network drivers get it via the driver_data field.
+// Callbacks get the spi field. txn() with NULL write sends filler bytes, with
+// NULL read discards what it receives
+struct mg_spi {
+  void *spi;              // Opaque SPI bus handle passed to all callbacks
+  void (*begin)(void *);  // Assert chip-select, start of transaction
+  void (*end)(void *);    // Deassert chip-select, end of transaction
+  void (*txn)(void *, uint8_t *write, uint8_t *read, size_t);  // Full duplex
+};
+
+// SPI bus for SPI-attached network chips, defined by the application.
+// Used by the drivers' INIT macros, e.g. MG_TCPIP_DRIVER_W5500_INIT
+extern struct mg_spi mg_spi;
+
+
+
+
 
 struct mg_flash {
   void *start;    // Address at which flash starts
   size_t size;    // Flash size
   size_t secsz;   // Sector size
   size_t align;   // Write alignment
+  bool (*read_fn)(void *, void *, size_t);         // Read function
   bool (*write_fn)(void *, const void *, size_t);  // Write function
   bool (*swap_fn)(void);                           // Swap partitions
+  bool (*init_fn)(struct mg_flash *);  // Optional, fills runtime attributes
 };
 
 extern struct mg_flash *mg_flash;
-bool mg_lfs_init(size_t size);
 
-bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash);
-bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash);
-bool mg_ota_flash_end(struct mg_flash *flash);
+// Reads memory-mapped (XIP) flash. Use as read_fn for such flash
+bool mg_flash_read_xip(void *addr, void *buf, size_t len);
 
-#endif
+// JEDEC SPI NOR flash: W25Q, P25Q, MX25 and similar, up to 16 MB, 3-byte
+// addresses, single-line SPI. MG_SPI_FLASH() wraps these into a struct mg_flash
+bool mg_spi_flash_init(struct mg_spi *spi, size_t *size);
+bool mg_spi_flash_read(struct mg_spi *spi, size_t ofs, void *buf, size_t len);
+bool mg_spi_flash_write(struct mg_spi *spi, size_t ofs, const void *buf,
+                        size_t len);
+
+// Defines struct mg_flash name for a JEDEC SPI NOR chip on the struct mg_spi
+// pointer spi. Start is 0, so addresses are flash offsets. The size comes
+// from the chip on first use, and stays 0 if there is no chip. For example:
+//   static struct mg_spi s_spi = {NULL, my_begin, my_end, my_txn};
+//   MG_SPI_FLASH(my_flash, &s_spi);
+//   #define MG_LFS_FLASH (&my_flash)  // In mongoose_config.h
+#define MG_SPI_FLASH(name, spi)                                    \
+  static bool name##_init(struct mg_flash *f) {                    \
+    if (f->size == 0) mg_spi_flash_init(spi, &f->size);            \
+    return f->size > 0;                                            \
+  }                                                                \
+  static bool name##_read(void *a, void *b, size_t n) {            \
+    return mg_spi_flash_read(spi, (size_t) a, b, n);               \
+  }                                                                \
+  static bool name##_write(void *a, const void *b, size_t n) {     \
+    return mg_spi_flash_write(spi, (size_t) a, b, n);              \
+  }                                                                \
+  struct mg_flash name = {NULL, 0, 4096, 1, name##_read,           \
+                          name##_write, NULL, name##_init}
 
 
 
@@ -4799,8 +4851,7 @@ enum {
   MG_TCPIP_EV_WIFI_CONNECT_ERR,  // Wi-Fi connection failed       driver and chip specific
   MG_TCPIP_EV_DRIVER,            // Driver-defined event          driver specific
   MG_TCPIP_EV_STATE6_CHANGE,     // IPv6 link state changed       uint8_t *(&ifp->state6)
-  MG_TCPIP_EV_PHY_RX,            // Radio frame received          struct mg_str *
-  MG_TCPIP_EV_PHY_TX,            // Radio frame about to be sent  struct mg_str *
+  MG_TCPIP_EV_PHY_INIT,          // PHY initialised               struct mg_phy *
   MG_TCPIP_EV_USER               // Starting ID for user-defined events
 };
 // clang-format on
@@ -4926,19 +4977,6 @@ extern const uint8_t mcast_addr[6];  // Multicast MAC address programmed by driv
 
 
 
-// SPI bus abstraction for SPI-attached network chips (e.g. W5500).
-// Populate and assign to the driver's driver_data field.
-struct mg_tcpip_spi {
-  void *spi;                                                   // Opaque SPI bus handle passed to all callbacks
-  void (*begin)(void *);                                       // Assert chip-select (start of transaction)
-  void (*end)(void *);                                         // Deassert chip-select (end of transaction)
-  void (*txn)(void *, uint8_t *write, uint8_t *read, size_t); // Full-duplex transfer: write and read len bytes simultaneously
-};
-
-// SPI bus for SPI-attached network chips, defined by the application.
-// Used by the drivers' INIT macros, e.g. MG_TCPIP_DRIVER_W5500_INIT
-extern struct mg_tcpip_spi mg_spi;
-
 // Alignment attributes for DMA-capable Ethernet descriptor buffers.
 // Use these on driver RX/TX descriptor arrays where the hardware requires
 // specific alignment.
@@ -4982,6 +5020,7 @@ extern struct mg_tcpip_spi mg_spi;
 #endif
 
 #endif
+
 
 
 
@@ -5607,8 +5646,10 @@ struct mg_phy {
 enum {
   // Set if PHY LEDs are connected to ground
   MG_PHY_LEDS_ACTIVE_HIGH = (1 << 0),
-  // Set when PHY clocks MAC. Otherwise, MAC clocks PHY
-  MG_PHY_CLOCKS_MAC = (1 << 1)
+  // Set on RMII when PHY clocks MAC. Otherwise, MAC clocks PHY
+  MG_PHY_CLOCKS_MAC = (1 << 1),
+  // Set on RGMII. Otherwise, we assume RMII
+  MG_PHY_RGMII = (1 << 2)
 };
 
 enum { MG_PHY_SPEED_10M, MG_PHY_SPEED_100M, MG_PHY_SPEED_1000M };
@@ -6432,7 +6473,7 @@ extern struct mg_tcpip_driver mg_tcpip_driver_usb_rp;
 extern struct mg_tcpip_driver mg_tcpip_driver_w5100;
 
 // Initialises W5100 on mgr. The application defines
-// struct mg_tcpip_spi mg_spi
+// struct mg_spi mg_spi
 #define MG_TCPIP_DRIVER_W5100_INIT(mgr)                          \
   do {                                                           \
     static struct mg_tcpip_if mif_;                              \
@@ -6459,7 +6500,7 @@ extern struct mg_tcpip_driver mg_tcpip_driver_w5100;
 extern struct mg_tcpip_driver mg_tcpip_driver_w5500;
 
 // Initialises W5500 on mgr. The application defines
-// struct mg_tcpip_spi mg_spi. Example: tutorials/rp/w5500-evb-pico
+// struct mg_spi mg_spi. Example: tutorials/rp/w5500-evb-pico
 #define MG_TCPIP_DRIVER_W5500_INIT(mgr)                          \
   do {                                                           \
     static struct mg_tcpip_if mif_;                              \
