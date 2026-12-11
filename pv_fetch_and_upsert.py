@@ -367,8 +367,10 @@ def load_extended_whitelist():
     return ids
 
 
-# ---------------- 分区维护（7 天保留） ----------------
-RETENTION_DAYS = 7
+# ---------------- 分区维护（30 天保留） ----------------
+# 2026-12-10 临时拉长：上游 ods_ly_data_hub_gfmjsj_new 疑似主动清理历史，
+# 我们的库是唯一副本，先保留 30 天等上游确认后再调回
+RETENTION_DAYS = 30
 
 
 def ensure_partitions(future_days=7):
@@ -760,9 +762,16 @@ def refetch_step(now):
             log.info('延迟回补(延迟 %s 分钟) [%s, %s) 拉取 %s 条，补写 %s 条',
                      delay // 60, a, b, fetched, ingested)
         except Exception as e:
-            log.warning('延迟回补失败 [%s, %s)，保持游标下次重试: %r', a, b, e)
-            save_refetch_state(cursors)
-            return False
+            # 分区缺失（CheckViolation: no partition of relation ... found）：
+            # ensure_partitions() 启动时 DROP 超期分区，回补线程可能撞到
+            # 历史日期的分区不存在，这种错误重试也没用，直接跳过继续追赶
+            if 'no partition of relation' in str(e):
+                log.warning('延迟回补跳过(分区不存在) [%s, %s): %s', a, b, e)
+                # 不 return False，让下面的推进游标逻辑继续执行
+            else:
+                log.warning('延迟回补失败 [%s, %s)，保持游标下次重试: %r', a, b, e)
+                save_refetch_state(cursors)
+                return False
         # 下一块：先 +1min，若已跨出当前时段，推进到当天下一个时段的起点；
         # 只有当天的时段全部补完才跳到次日首块（不能直接跳次日，否则会整段
         # 跳过同一天的后续采集时段，例如 12:59 -> 次日 10:00 会漏掉 14:00-16:00）。

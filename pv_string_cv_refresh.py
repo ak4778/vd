@@ -23,13 +23,20 @@
     ⑤ -5%<本行偏差率<0 或 5%<本行偏差率<10%
   low_current 快照保留（偏差率/极差为空），不参与偏差异常判定。
 
+查询C（--export-c-csv）：在查询B 基础上按报警类型聚合，统计 4 个 1 小时窗口内
+  每个"报警类型 × 支路"的报警次数，每个分组只保留 |报警值| 最大的一行。
+  行粒度 = 时间段 × 公司 × 场站 × 组串编号 × 逆变器ID × 支路编号 × 报警类型（①~⑤ 分开计）。
+  列 = 查询B 的 13 列（首列改为 时间段 = 1 小时窗口标签，如 2026-12-03 10-11）
+       + 报警最大值（保留原符号，按 |报警值| 最大挑选）+ 报警次数。
+
 用法：
   python pv_string_cv_refresh.py 2026-11-12                 # 生成当日 5 分钟汇总
   python pv_string_cv_refresh.py 2026-11-12 --export-csv     # 查询A 明细 -> pv_queryA_20261112.csv，不改库
   python pv_string_cv_refresh.py 2026-11-12 --export-csv --start 10 --end 11   # 只导出 10:00-11:00
   python pv_string_cv_refresh.py 2026-11-12 --export-b-csv   # 查询B 汇总 -> pv_queryB_20261112.csv，不改库
   python pv_string_cv_refresh.py 2026-11-12 --export-b-csv "D:/data/b.csv"     # 指定输出路径
-  注：--export-csv 与 --export-b-csv 互斥；导出 CSV 均为 UTF-8 BOM，Excel 可直接打开。
+  python pv_string_cv_refresh.py 2026-11-12 --export-c-csv   # 查询C 报警次数统计 -> pv_queryC_20261112.csv
+  注：--export-csv / --export-b-csv / --export-c-csv 三者互斥；导出 CSV 均为 UTF-8 BOM，Excel 可直接打开。
 """
 import argparse
 import codecs
@@ -515,6 +522,103 @@ def export_query_b_csv(cur, day, path):
         return sum(1 for _ in f) - 1
 
 
+def build_query_c_sql(day):
+    """查询C：在查询B 基础上按 报警类型 × 支路 × 1 小时窗口 聚合。
+
+    口径：
+      - 只统计有报警的行；报警类型为复合值（如 ③|⑤）时按 ①~⑤ 拆开分别计数，
+        同一行触发多个报警则在每个报警分组里各计一次
+      - 分组键 = 小时窗口 + 公司 + 场站 + 组串编号 + 逆变器ID + 支路编号 + 报警类型
+      - 每个分组只保留 |报警值| 最大的一行（并列时取时间最早），报警值保留原符号
+      - 报警次数 = 该分组内的行数（即该报警在该小时窗口内出现的次数）
+    """
+    detail = build_query_b_detail_sql(day)
+    part = ('x.period, x."公司", x."场站",\n'
+            '              x."组串编号", x."逆变器ID", x."支路编号", x.alarm_tag')
+    return f"""
+    WITH b AS (
+{detail}
+    ),
+    x AS (
+        SELECT
+            CASE extract(hour FROM b."时间戳")
+                WHEN 10 THEN '{day} 10-11'
+                WHEN 12 THEN '{day} 12-13'
+                WHEN 14 THEN '{day} 14-15'
+                WHEN 15 THEN '{day} 15-16'
+            END AS period,
+            b."时间戳", b."公司", b."场站", b."组串编号", b."逆变器ID", b."支路编号",
+            b."支路电流", b."组串平均电流", b."单支路当前偏差率(%)",
+            b."整体偏差率(%)", b."偏差率变化速率(%/h)", b."20分钟相对极差(%)",
+            t.alarm_tag, t.alarm_val
+        FROM b
+        CROSS JOIN LATERAL unnest(
+            string_to_array(b."报警类型", '|'),
+            string_to_array(b."报警值", '|')
+        ) AS t(alarm_tag, alarm_val)
+        WHERE b."报警类型" IS NOT NULL
+    ),
+    rk AS (
+        SELECT
+            x.*,
+            count(*) OVER (PARTITION BY {part}) AS alarm_cnt,
+            row_number() OVER (
+                PARTITION BY {part}
+                ORDER BY abs(x.alarm_val::numeric) DESC, x."时间戳"
+            ) AS rn
+        FROM x
+    )
+    SELECT
+        rk.period                   AS "时间段",
+        rk."公司"                   AS "公司",
+        rk."场站"                   AS "场站",
+        rk."组串编号"               AS "组串编号",
+        rk."逆变器ID"               AS "逆变器ID",
+        rk."支路编号"               AS "支路编号",
+        rk."支路电流"               AS "支路电流",
+        rk."组串平均电流"           AS "组串平均电流",
+        rk."单支路当前偏差率(%)"    AS "单支路当前偏差率(%)",
+        rk."整体偏差率(%)"          AS "整体偏差率(%)",
+        rk."偏差率变化速率(%/h)"    AS "偏差率变化速率(%/h)",
+        rk."20分钟相对极差(%)"      AS "20分钟相对极差(%)",
+        rk.alarm_tag                AS "报警类型",
+        rk.alarm_val                AS "报警最大值",
+        rk.alarm_cnt                AS "报警次数"
+    FROM rk
+    WHERE rk.rn = 1
+    ORDER BY
+        CASE rk.period
+            WHEN '{day} 10-11' THEN 1
+            WHEN '{day} 12-13' THEN 2
+            WHEN '{day} 14-15' THEN 3
+            WHEN '{day} 15-16' THEN 4
+        END,
+        rk."公司",
+        rk."场站",
+        rk."组串编号",
+        rk."逆变器ID",
+        substring(rk."支路编号" FROM 'STRING_BRANCH([0-9]+)_A')::int,
+        CASE rk.alarm_tag
+            WHEN '①绝对值报警' THEN 1
+            WHEN '②死值校验'   THEN 2
+            WHEN '③突变报警'   THEN 3
+            WHEN '④超限异常'   THEN 4
+            WHEN '⑤轻度异常'   THEN 5
+        END
+    """
+
+
+def export_query_c_csv(cur, day, path):
+    """按查询C 导出 CSV（UTF-8 BOM），返回数据行数。"""
+    with open(path, 'wb') as f:
+        f.write(codecs.BOM_UTF8)
+        cur.copy_expert(
+            'COPY (' + build_query_c_sql(day) + ') '
+            "TO STDOUT WITH (FORMAT csv, HEADER true)", f)
+    with open(path, 'rb') as f:
+        return sum(1 for _ in f) - 1
+
+
 def main():
     ap = argparse.ArgumentParser(description='按日期生成 5 分钟汇总，或按查询A/B 导出 CSV')
     ap.add_argument('day', help='日期，例如 2026-11-12')
@@ -524,15 +628,20 @@ def main():
     ap.add_argument('--export-b-csv', nargs='?', const='', default=None,
                     help='按查询B 导出 4 个 1 小时窗口支路汇总 CSV（可指定路径），'
                          '默认 pv_queryB_<日期>.csv；导出后直接退出，不改库')
+    ap.add_argument('--export-c-csv', nargs='?', const='', default=None,
+                    help='按查询C 导出报警次数统计 CSV（可指定路径），'
+                         '默认 pv_queryC_<日期>.csv；导出后直接退出，不改库')
     ap.add_argument('--start', default=None,
                     help='导出起始时间（左闭），如 10 或 10:30；默认沿用 4 个采集窗口')
     ap.add_argument('--end', default=None,
                     help='导出结束时间（右开），如 11 或 11:30；需与 --start 同时给')
     args = ap.parse_args()
 
-    if args.export_csv is not None and args.export_b_csv is not None:
-        ap.error('--export-csv 与 --export-b-csv 不能同时使用')
-    if args.export_csv is None and args.export_b_csv is None and (args.start or args.end):
+    if sum(x is not None for x in (args.export_csv, args.export_b_csv,
+                                   args.export_c_csv)) > 1:
+        ap.error('--export-csv / --export-b-csv / --export-c-csv 不能同时使用')
+    if (args.export_csv is None and args.export_b_csv is None
+            and args.export_c_csv is None and (args.start or args.end)):
         ap.error('--start/--end 只能与 --export-csv 一起使用')
 
     start = end = None
@@ -555,6 +664,15 @@ def main():
 
     t_all = time.time()
     try:
+        if args.export_c_csv is not None:
+            default_name = f'pv_queryC_{day.replace("-", "")}.csv'
+            out = os.path.abspath(args.export_c_csv or os.path.join(BASE_DIR, default_name))
+            print(f'导出查询C 报警次数统计 {day} [4个1小时窗口] -> {out}', flush=True)
+            n = export_query_c_csv(cur, day, out)
+            conn.rollback()
+            print(f'已导出 {n} 行，用时 {time.time() - t_all:.1f}s', flush=True)
+            return
+
         if args.export_b_csv is not None:
             default_name = f'pv_queryB_{day.replace("-", "")}.csv'
             out = os.path.abspath(args.export_b_csv or os.path.join(BASE_DIR, default_name))
