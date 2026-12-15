@@ -107,6 +107,38 @@ int ds_get_recent_alarms(struct ds_alarm *rows, int max_rows);
 int ds_get_alarms_range(const char *start, const char *end,
                         struct ds_alarm *rows, int max_rows);
 
+// ---- 光伏电流异常查询（仅 PG 模式实现；SQLite/CSV 模式不支持） ----
+// 行结构对应 PG 表 pv_circuit_ab（由 pv_to_excel.py 写入维护）
+struct ds_pv_circuit_ab {
+  char abnormal_date[16];
+  char region_company_name[128];
+  char station_name[128];
+  char site_id[64];
+  char device_id[64];
+  char inverter_name[128];
+  char ts[24];
+  char time_window[32];
+  int  total_branch_cnt;
+  int  neg_branch_cnt;
+  int  zero_branch_cnt;
+  int  fluct_branch_cnt;
+  int  total_neg_seconds;
+  int  total_zero_seconds;
+};
+
+// ds_get_pv_circuit_ab_page: 按 abnormal_date + ts 倒序分页查询。
+// date / region / station_name / device_id 为可选精确过滤（NULL/空 = 不限）。
+// keyword 为可选模糊搜索（场站 / 逆变器名 / 逆变器ID）。
+// 返回实际行数（0 = 空页；-1 = 不支持或查询失败）。
+int ds_get_pv_circuit_ab_page(int page, int page_size,
+                              unsigned long long *total_out,
+                              struct ds_pv_circuit_ab *rows, int max_rows,
+                              const char *date,
+                              const char *region,
+                              const char *station_name,
+                              const char *device_id,
+                              const char *keyword);
+
 #ifdef __cplusplus
 }
 #endif

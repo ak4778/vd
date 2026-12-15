@@ -1502,6 +1502,247 @@ static void handle_alarms_get(struct mg_connection *c,
   start_thread(alarm_page_thread, w);
 }
 
+// ---- 光伏电流异常分页查询（/api/pv-circuit-ab/get，仅 PG 模式） ----
+// 异步模型与 /api/alarms/get 完全相同：worker 线程查库 + 组装 JSON，
+// 事件循环线程由 dispatch_results 回写。
+#define PV_AB_PAGE_MAX 200
+#define PV_AB_PAGE_INDEX_MAX 10000
+
+struct pv_circuit_ab_page_work {
+  unsigned long long conn_id;
+  int page;
+  int page_size;
+  char keyword[128];
+  char date[11];
+  char region[128];
+  char station_name[128];
+  char device_id[64];
+  int n;
+  unsigned long long total;
+  struct ds_pv_circuit_ab rows[PV_AB_PAGE_MAX];
+};
+
+static int pv_ab_append(char *out, int pos, int cap, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int room = cap - pos;
+  int n = vsnprintf(out + pos, room > 0 ? (size_t) room : 0, fmt, ap);
+  va_end(ap);
+  if (n < 0) return pos;
+  if (n >= room) return cap;
+  return pos + n;
+}
+
+static int pv_ab_row_json(char *out, int pos, int cap,
+                          const struct ds_pv_circuit_ab *r) {
+  pos = pv_ab_append(out, pos, cap,
+    "{\"abnormal_date\":\"");
+  pos = json_escape_append(out, pos, cap, r->abnormal_date);
+  pos = pv_ab_append(out, pos, cap, "\",\"region_company_name\":\"");
+  pos = json_escape_append(out, pos, cap, r->region_company_name);
+  pos = pv_ab_append(out, pos, cap, "\",\"station_name\":\"");
+  pos = json_escape_append(out, pos, cap, r->station_name);
+  pos = pv_ab_append(out, pos, cap, "\",\"site_id\":\"");
+  pos = json_escape_append(out, pos, cap, r->site_id);
+  pos = pv_ab_append(out, pos, cap, "\",\"device_id\":\"");
+  pos = json_escape_append(out, pos, cap, r->device_id);
+  pos = pv_ab_append(out, pos, cap, "\",\"inverter_name\":\"");
+  pos = json_escape_append(out, pos, cap, r->inverter_name);
+  pos = pv_ab_append(out, pos, cap, "\",\"ts\":\"");
+  pos = json_escape_append(out, pos, cap, r->ts);
+  pos = pv_ab_append(out, pos, cap, "\",\"time_window\":\"");
+  pos = json_escape_append(out, pos, cap, r->time_window);
+  pos = pv_ab_append(out, pos, cap,
+    "\",\"total_branch_cnt\":%d,\"neg_branch_cnt\":%d,"
+    "\"zero_branch_cnt\":%d,\"fluct_branch_cnt\":%d,"
+    "\"total_neg_seconds\":%d,\"total_zero_seconds\":%d}",
+    r->total_branch_cnt, r->neg_branch_cnt, r->zero_branch_cnt,
+    r->fluct_branch_cnt, r->total_neg_seconds, r->total_zero_seconds);
+  return pos;
+}
+
+static char *pv_ab_build_items_frame(const char *prefix,
+                                     const struct ds_pv_circuit_ab *rows,
+                                     int n, size_t *out_len) {
+  size_t cap = (size_t) n * 768 + 256;
+  if (cap < 1024) cap = 1024;
+  for (int attempt = 0; attempt < 6; attempt++) {
+    if (cap > (size_t) 16 * 1024 * 1024) break;
+    char *buf = (char *) malloc(cap);
+    if (buf == NULL) return NULL;
+    int pos = pv_ab_append(buf, 0, (int) cap, "%s", prefix);
+    for (int i = 0; i < n; i++) {
+      if (i > 0) pos = pv_ab_append(buf, pos, (int) cap, ",");
+      pos = pv_ab_row_json(buf, pos, (int) cap, &rows[i]);
+    }
+    pos = pv_ab_append(buf, pos, (int) cap, "]}");
+    if (pos < (int) cap) {
+      if (attempt > 0) {
+        MG_INFO(("pv_ab frame enlarged: %zu bytes (n=%d)", cap, n));
+      }
+      *out_len = (size_t) pos;
+      return buf;
+    }
+    free(buf);
+    cap *= 2;
+  }
+  return NULL;
+}
+
+static void pv_ab_page_thread(void *param) {
+  struct pv_circuit_ab_page_work *w = (struct pv_circuit_ab_page_work *) param;
+  unsigned long long total = 0;
+  int n = ds_get_pv_circuit_ab_page(
+    w->page, w->page_size, &total, w->rows, PV_AB_PAGE_MAX,
+    w->date[0] ? w->date : NULL,
+    w->region[0] ? w->region : NULL,
+    w->station_name[0] ? w->station_name : NULL,
+    w->device_id[0] ? w->device_id : NULL,
+    w->keyword[0] ? w->keyword : NULL);
+  w->n = n;
+  w->total = total;
+
+  int status = 200;
+  char *body = NULL;
+  size_t len = 0;
+  if (n < 0) {
+    status = 503;
+    body = strdup("{\"error\":\"PV circuit query failed or unsupported\"}");
+  } else {
+    char prefix[128];
+    snprintf(prefix, sizeof(prefix),
+      "{\"total\":%llu,\"page\":%d,\"pageSize\":%d,\"items\":[",
+      total, w->page, w->page_size);
+    body = pv_ab_build_items_frame(prefix, w->rows, n, &len);
+    if (body == NULL) {
+      status = 500;
+      body = strdup("{\"error\":\"Memory allocation failed\"}");
+    }
+  }
+  if (body != NULL) {
+    if (len == 0) len = strlen(body);
+    push_result(w->conn_id, status, body, len);
+  }
+  free(w);
+}
+
+// mg_http_get_var() copies at most dst_len-1 bytes, so an oversized CJK value is
+// cut mid-character and leaves an INCOMPLETE UTF-8 sequence at the tail. libpq
+// rejects that outright ("invalid byte sequence for encoding UTF8"), which would
+// surface as HTTP 503 for what is really just a too-long filter value. Drop the
+// trailing partial sequence so the value stays valid UTF-8.
+static void utf8_trim_partial_tail(char *s) {
+  size_t n = strlen(s);
+  if (n == 0) return;
+  size_t i = n;
+  while (i > 0 && ((unsigned char) s[i - 1] & 0xC0) == 0x80) i--;  // skip continuations
+  if (i == 0) { s[0] = '\0'; return; }        // all continuation bytes: invalid, drop all
+  unsigned char lead = (unsigned char) s[i - 1];
+  if (lead < 0x80) return;                     // ASCII tail: already complete
+  size_t need;
+  if ((lead & 0xE0) == 0xC0) need = 2;
+  else if ((lead & 0xF0) == 0xE0) need = 3;
+  else if ((lead & 0xF8) == 0xF0) need = 4;
+  else { s[i - 1] = '\0'; return; }            // invalid lead byte: drop it
+  if (n - (i - 1) < need) s[i - 1] = '\0';     // incomplete sequence: cut at the lead byte
+}
+
+// True only for well-formed UTF-8 (rejects bad lead/continuation bytes,
+// overlong forms, surrogates and anything above U+10FFFF). mg_http_get_var()
+// percent-decodes raw bytes, so a hand-written URL such as "?stationName=%FF%FE"
+// delivers invalid bytes; PostgreSQL then answers "invalid byte sequence for
+// encoding UTF8", which used to surface as a misleading 503. Validate at the
+// HTTP boundary and answer 400 instead.
+static int utf8_is_valid(const char *s) {
+  const unsigned char *p = (const unsigned char *) s;
+  while (*p != '\0') {
+    unsigned char c = *p;
+    size_t need;
+    unsigned int cp;
+    if (c < 0x80) { p++; continue; }
+    if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1Fu; }
+    else if (c >= 0xE0 && c <= 0xEF) { need = 2; cp = c & 0x0Fu; }
+    else if (c >= 0xF0 && c <= 0xF4) { need = 3; cp = c & 0x07u; }
+    else return 0;                      // bare continuation or invalid lead byte
+    p++;
+    for (size_t i = 0; i < need; i++, p++) {
+      if ((*p & 0xC0) != 0x80) return 0;
+      cp = (cp << 6) | (*p & 0x3Fu);
+    }
+    if (need == 1 && cp < 0x80) return 0;        // overlong
+    if (need == 2 && cp < 0x800) return 0;       // overlong
+    if (need == 3 && cp < 0x10000) return 0;     // overlong
+    if (cp >= 0xD800 && cp <= 0xDFFF) return 0;  // UTF-16 surrogate half
+    if (cp > 0x10FFFF) return 0;
+  }
+  return 1;
+}
+
+static void handle_pv_circuit_ab_get(struct mg_connection *c,
+                                     struct mg_http_message *hm) {
+  int page = 1;
+  int page_size = get_default_page_size();
+  char page_buf[16] = "", size_buf[16] = "";
+
+  mg_http_get_var(&hm->query, "page", page_buf, sizeof(page_buf));
+  mg_http_get_var(&hm->query, "pageSize", size_buf, sizeof(size_buf));
+  if (page_buf[0] != '\0' &&
+      !parse_positive_int(page_buf, PV_AB_PAGE_INDEX_MAX, &page)) {
+    mg_http_reply(c, 400, s_json_header,
+      "{\"error\":\"Invalid parameter: page must be an integer in [1,10000]\"}");
+    return;
+  }
+  if (size_buf[0] != '\0' &&
+      !parse_positive_int(size_buf, 1000000, &page_size)) {
+    mg_http_reply(c, 400, s_json_header,
+      "{\"error\":\"Invalid parameter: pageSize must be a positive integer\"}");
+    return;
+  }
+  int max_page_size = get_max_page_size();
+  if (max_page_size > PV_AB_PAGE_MAX) max_page_size = PV_AB_PAGE_MAX;
+  if (page_size > max_page_size) page_size = max_page_size;
+
+  struct pv_circuit_ab_page_work *w =
+    (struct pv_circuit_ab_page_work *) calloc(1, sizeof(*w));
+  if (w == NULL) {
+    mg_http_reply(c, 500, s_json_header, "{\"error\":\"Memory allocation failed\"}");
+    return;
+  }
+  w->conn_id = c->id;
+  w->page = page;
+  w->page_size = page_size;
+  mg_http_get_var(&hm->query, "keyword", w->keyword, sizeof(w->keyword));
+  mg_http_get_var(&hm->query, "region", w->region, sizeof(w->region));
+  mg_http_get_var(&hm->query, "stationName", w->station_name, sizeof(w->station_name));
+  mg_http_get_var(&hm->query, "deviceId", w->device_id, sizeof(w->device_id));
+  utf8_trim_partial_tail(w->keyword);
+  utf8_trim_partial_tail(w->region);
+  utf8_trim_partial_tail(w->station_name);
+  utf8_trim_partial_tail(w->device_id);
+  if (!utf8_is_valid(w->keyword) || !utf8_is_valid(w->region) ||
+      !utf8_is_valid(w->station_name) || !utf8_is_valid(w->device_id)) {
+    free(w);
+    mg_http_reply(c, 400, s_json_header,
+      "{\"error\":\"Invalid parameter: filter values must be valid UTF-8\"}");
+    return;
+  }
+
+  char date_buf[24] = "";
+  mg_http_get_var(&hm->query, "date", date_buf, sizeof(date_buf));
+  if (date_buf[0] != '\0') {
+    char norm[24];
+    if (!parse_ts_param(date_buf, 0, norm, sizeof(norm))) {
+      free(w);
+      mg_http_reply(c, 400, s_json_header,
+        "{\"error\":\"Invalid parameter: date must be YYYY-MM-DD\"}");
+      return;
+    }
+    memcpy(w->date, norm, 10);
+    w->date[10] = '\0';
+  }
+  start_thread(pv_ab_page_thread, w);
+}
+
 // ---- 告警 XLSX 导出（/api/alarms/export?date=... 或 start=...&end=...，仅 PG 模式） ----
 // 与分页查询同一异步模型：worker 线程按时间区间查库 -> 组装 XLSX（OOXML 包）
 // -> 事件循环线程带附件响应头回写。行数上限防止超大导出耗尽内存。
@@ -2214,6 +2455,13 @@ static void fn(struct mg_connection *c, int ev, void *ev_data) {
         mg_http_reply(c, 405, s_json_header, "{\"error\":\"Method Not Allowed\"}");
       } else {
         handle_alarms_get(c, hm);
+      }
+    } else if (mg_match(hm->uri, mg_str("/api/pv-circuit-ab/get"), NULL)) {
+      // 光伏电流异常分页查询（与 /api/alarms/get 同一异步模型）
+      if (mg_strcmp(hm->method, mg_str("GET")) != 0) {
+        mg_http_reply(c, 405, s_json_header, "{\"error\":\"Method Not Allowed\"}");
+      } else {
+        handle_pv_circuit_ab_get(c, hm);
       }
     } else if (mg_match(hm->uri, mg_str("/api/nodes/#"), NULL) && !video_devices_enabled()) {
       // 视频设备功能已禁用：所有 /api/nodes/* 接口统一拒绝，不触发任何数据库/数据加载

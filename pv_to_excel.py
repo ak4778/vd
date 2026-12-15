@@ -10,7 +10,51 @@ import sys
 from datetime import date, datetime, time, timedelta, timezone
 
 import psycopg2
+from psycopg2.extras import execute_values
 from openpyxl import Workbook
+
+# ---------------- PG 目标表 ----------------
+PG_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS pv_circuit_ab (
+    abnormal_date       DATE        NOT NULL,
+    region_company_name TEXT,
+    station_name        TEXT,
+    site_id             TEXT,
+    device_id           TEXT        NOT NULL,
+    inverter_name       TEXT,
+    ts                  TIMESTAMP   NOT NULL,
+    time_window         TEXT,
+    total_branch_cnt    INTEGER,
+    neg_branch_cnt      INTEGER,
+    zero_branch_cnt     INTEGER,
+    fluct_branch_cnt    INTEGER,
+    total_neg_seconds   INTEGER,
+    total_zero_seconds  INTEGER,
+    PRIMARY KEY (device_id, ts)
+);
+"""
+
+PG_UPSERT = """
+INSERT INTO pv_circuit_ab (
+    abnormal_date, region_company_name, station_name, site_id,
+    device_id, inverter_name, ts, time_window,
+    total_branch_cnt, neg_branch_cnt, zero_branch_cnt, fluct_branch_cnt,
+    total_neg_seconds, total_zero_seconds
+) VALUES %s
+ON CONFLICT (device_id, ts) DO UPDATE SET
+    abnormal_date       = EXCLUDED.abnormal_date,
+    region_company_name = EXCLUDED.region_company_name,
+    station_name        = EXCLUDED.station_name,
+    site_id             = EXCLUDED.site_id,
+    inverter_name       = EXCLUDED.inverter_name,
+    time_window         = EXCLUDED.time_window,
+    total_branch_cnt    = EXCLUDED.total_branch_cnt,
+    neg_branch_cnt      = EXCLUDED.neg_branch_cnt,
+    zero_branch_cnt     = EXCLUDED.zero_branch_cnt,
+    fluct_branch_cnt    = EXCLUDED.fluct_branch_cnt,
+    total_neg_seconds   = EXCLUDED.total_neg_seconds,
+    total_zero_seconds  = EXCLUDED.total_zero_seconds
+"""
 
 # ---------------- 配置 ----------------
 COLUMNS = [                                 # 输出列（顺序、表头与支路异常20261019.xlsx 完全一致）
@@ -147,16 +191,38 @@ def main():
     # 生成 SQL
     sql = SQL_TEMPLATE.format(day=day_s, cols=', '.join(c for c, _ in COLUMNS))
 
-    # 查询
+    # 查询 + PG 写入
     with open('data_config.json', encoding='utf-8') as f:
         conn = psycopg2.connect(json.load(f)['pgConnStr'])
     try:
         cur = conn.cursor()
-        print(f'查询 {day_s} ...')
-        # 服务端默认 statement_timeout 会让大分区（上亿行）的聚合被中途取消
         cur.execute('SET statement_timeout = 0')
+
+        # 确保 pg 表存在
+        cur.execute(PG_TABLE_DDL)
+        print(f'已确认 pv_circuit_ab 表存在')
+
+        print(f'查询 {day_s} ...')
         cur.execute(sql)
         rows = cur.fetchall()
+
+        # ---- 写入 pv_circuit_ab ----
+        if rows:
+            # rows 顺序: region_company_name, station_name, site_id, device_id,
+            #           inverter_name, ts, time_window,
+            #           total_branch_cnt, neg_branch_cnt, zero_branch_cnt,
+            #           fluct_branch_cnt, total_neg_seconds, total_zero_seconds
+            pg_values = [
+                (date_obj, r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+                 r[7], r[8], r[9], r[10], r[11], r[12])
+                for r in rows
+            ]
+            execute_values(cur, PG_UPSERT, pg_values, page_size=5000)
+            print(f'已写入 pv_circuit_ab {len(pg_values)} 行')
+        else:
+            print(f'{day_s} 无异常数据，跳过 pg 写入')
+
+        conn.commit()
         cur.close()
     finally:
         conn.close()

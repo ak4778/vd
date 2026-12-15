@@ -21,6 +21,13 @@
 
 // Cross-platform mutex (same model as sqlite_driver: one global connection
 // guarded by a single mutex; libpq connections are not thread-safe)
+//
+// pg_ensure_connected_locked() is invoked on every lock acquisition so a
+// connection dropped by the server (pg_terminate_backend, network blip,
+// PG restart) is transparently re-established instead of leaving every
+// query failing with "no connection to the server" until a manual restart.
+static void pg_ensure_connected_locked(void);
+
 #if defined(_WIN32) || defined(_WIN64)
 static CRITICAL_SECTION s_pg_mutex;
 static int s_mutexes_initialized = 0;
@@ -31,16 +38,66 @@ static void pg_mutex_init(void) {
     s_mutexes_initialized = 1;
   }
 }
-static void pg_mutex_lock(void) { EnterCriticalSection(&s_pg_mutex); }
+static void pg_mutex_lock(void) {
+  EnterCriticalSection(&s_pg_mutex);
+  pg_ensure_connected_locked();
+}
 static void pg_mutex_unlock(void) { LeaveCriticalSection(&s_pg_mutex); }
 #else
 static pthread_mutex_t s_pg_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void pg_mutex_init(void) { (void)0; }
-static void pg_mutex_lock(void) { pthread_mutex_lock(&s_pg_mutex); }
+static void pg_mutex_lock(void) {
+  pthread_mutex_lock(&s_pg_mutex);
+  pg_ensure_connected_locked();
+}
 static void pg_mutex_unlock(void) { pthread_mutex_unlock(&s_pg_mutex); }
 #endif
 
 static PGconn *s_conn = NULL;
+// Connection string captured by pg_init(); used to rebuild a dropped connection.
+static char s_conninfo[1024] = {0};
+static int s_reconnect_count = 0;
+
+// Must be called with s_pg_mutex held (pg_mutex_lock does it automatically).
+// No-op until pg_init() has both stored the conninfo and opened s_conn, so
+// pg_init() itself keeps full control of the initial connect.
+//
+// Recovery strategy: PQreset() first (reuses the same PGconn, identity and
+// options preserved). If the reset fails, open a brand-new connection and
+// swap it in. On total failure the old (dead) handle is kept so that later
+// lock acquisitions keep retrying — early `s_conn == NULL` guards in the
+// query functions still mean "never initialised", not "currently down".
+static void pg_ensure_connected_locked(void) {
+  if (s_conninfo[0] == '\0' || s_conn == NULL) return;
+  if (PQstatus(s_conn) == CONNECTION_OK) return;
+
+  char cause[256];
+  snprintf(cause, sizeof(cause), "%s", PQerrorMessage(s_conn));
+  // Trim trailing newline for tidier logs
+  size_t cl = strlen(cause);
+  while (cl > 0 && (cause[cl - 1] == '\n' || cause[cl - 1] == '\r')) cause[--cl] = '\0';
+  fprintf(stderr, "PG connection lost (%s); reconnecting...\n", cause);
+
+  PQreset(s_conn);
+  if (PQstatus(s_conn) != CONNECTION_OK) {
+    PGconn *fresh = PQconnectdb(s_conninfo);
+    if (fresh != NULL && PQstatus(fresh) == CONNECTION_OK) {
+      PQfinish(s_conn);
+      s_conn = fresh;
+    } else {
+      fprintf(stderr, "PG reconnect failed: %s\n",
+              fresh != NULL ? PQerrorMessage(fresh) : "out of memory");
+      if (fresh != NULL) PQfinish(fresh);
+      return;  // keep the old handle so the next request retries
+    }
+  }
+
+  // Same invariant as pg_init(): UTF-8 client encoding for CJK round-trips.
+  PGresult *res = PQexec(s_conn, "SET client_encoding TO 'UTF8'");
+  PQclear(res);
+  s_reconnect_count++;
+  fprintf(stderr, "PG reconnected OK (reconnect #%d)\n", s_reconnect_count);
+}
 
 static int count_commas(const char *str) {
   if (str == NULL || *str == '\0') return 0;
@@ -197,6 +254,11 @@ static int build_where_sql(struct ds_query *query, char *where, int where_len,
 
 static int pg_init(const char *conninfo) {
   pg_mutex_init();
+
+  // Remember the connection string so pg_ensure_connected_locked() can rebuild
+  // the connection after the server drops it (must be set before the initial
+  // connect so a later reconnect never races with an empty value).
+  snprintf(s_conninfo, sizeof(s_conninfo), "%s", conninfo != NULL ? conninfo : "");
 
   pg_mutex_lock();
   // 空连接串 → libpq 回退标准 PG* 环境变量 / 默认（localhost:5432, 同名库和用户）
@@ -1082,6 +1144,156 @@ int pg_get_recent_alarms(struct ds_alarm *rows, int max_rows) {
   PQclear(res);
   pg_mutex_unlock();
   return n;
+}
+
+// ---- 光伏电流异常分页查询（pv_circuit_ab） ----
+// 按 abnormal_date DESC, ts DESC 排序；可选单日过滤（abnormal_date）、三个精确过滤
+// （region_company_name / station_name / device_id）、keyword 模糊搜索（场站/逆变器名/ID）。
+// 参数化 SQL，列名硬编码。
+int pg_get_pv_circuit_ab_page(int page, int page_size,
+                              unsigned long long *total_out,
+                              struct ds_pv_circuit_ab *rows, int max_rows,
+                              const char *date,
+                              const char *region,
+                              const char *station_name,
+                              const char *device_id,
+                              const char *keyword) {
+  if (total_out != NULL) *total_out = 0;
+  if (s_conn == NULL || rows == NULL || max_rows <= 0 ||
+      page < 1 || page_size < 1) return -1;
+  if (page_size > max_rows) page_size = max_rows;
+
+  const int use_date       = (date != NULL && date[0] != '\0');
+  const int use_region     = (region != NULL && region[0] != '\0');
+  const int use_station    = (station_name != NULL && station_name[0] != '\0');
+  const int use_device     = (device_id != NULL && device_id[0] != '\0');
+  const int use_keyword    = (keyword != NULL && keyword[0] != '\0');
+  char like_pattern[256] = "";
+  if (use_keyword) snprintf(like_pattern, sizeof(like_pattern), "%%%s%%", keyword);
+
+  pg_mutex_lock();
+  if (s_conn == NULL) { pg_mutex_unlock(); return -1; }
+
+  // --- WHERE 片段：COUNT 和 SELECT 共用 ---
+  char cwhere[512] = "";
+  const char *cvals[20];
+  int cn = 0, cidx = 1, chas = 0;
+  if (use_date) {
+    const char *conj = chas ? " AND" : " WHERE";
+    snprintf(cwhere + strlen(cwhere), sizeof(cwhere) - strlen(cwhere),
+             "%s abnormal_date = $%d", conj, cidx);
+    cvals[cn++] = date; cidx++; chas = 1;
+  }
+  if (use_region) {
+    const char *conj = chas ? " AND" : " WHERE";
+    snprintf(cwhere + strlen(cwhere), sizeof(cwhere) - strlen(cwhere),
+             "%s region_company_name = $%d", conj, cidx);
+    cvals[cn++] = region; cidx++; chas = 1;
+  }
+  if (use_station) {
+    const char *conj = chas ? " AND" : " WHERE";
+    snprintf(cwhere + strlen(cwhere), sizeof(cwhere) - strlen(cwhere),
+             "%s station_name = $%d", conj, cidx);
+    cvals[cn++] = station_name; cidx++; chas = 1;
+  }
+  if (use_device) {
+    const char *conj = chas ? " AND" : " WHERE";
+    snprintf(cwhere + strlen(cwhere), sizeof(cwhere) - strlen(cwhere),
+             "%s device_id = $%d", conj, cidx);
+    cvals[cn++] = device_id; cidx++; chas = 1;
+  }
+  if (use_keyword) {
+    const char *conj = chas ? " AND" : " WHERE";
+    snprintf(cwhere + strlen(cwhere), sizeof(cwhere) - strlen(cwhere),
+             "%s (station_name LIKE $%d OR inverter_name LIKE $%d OR device_id LIKE $%d)",
+             conj, cidx, cidx + 1, cidx + 2);
+    cvals[cn++] = like_pattern; cvals[cn++] = like_pattern; cvals[cn++] = like_pattern;
+    cidx += 3; chas = 1;
+  }
+
+  // --- COUNT ---
+  char count_sql[512];
+  snprintf(count_sql, sizeof(count_sql), "SELECT count(*) FROM pv_circuit_ab%s", cwhere);
+  PGresult *res = PQexecParams(s_conn, count_sql, cn, NULL, cvals, NULL, NULL, 0);
+  if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK) {
+    fprintf(stderr, "PG pv_circuit_ab count error: %s\n", PQerrorMessage(s_conn));
+    PQclear(res); pg_mutex_unlock(); return -1;
+  }
+  if (total_out) {
+    char *v = PQgetvalue(res, 0, 0);
+    *total_out = v ? strtoull(v, NULL, 10) : 0;
+  }
+  PQclear(res);
+
+  // --- SELECT ---
+  char limbuf[16], offbuf[16];
+  snprintf(limbuf, sizeof(limbuf), "%d", page_size);
+  snprintf(offbuf, sizeof(offbuf), "%d", (page - 1) * page_size);
+
+  char sel_sql[1280];
+  snprintf(sel_sql, sizeof(sel_sql),
+    "SELECT COALESCE(to_char(abnormal_date, 'YYYY-MM-DD'), ''),"
+    " COALESCE(region_company_name, ''), COALESCE(station_name, ''),"
+    " COALESCE(site_id, ''), device_id, COALESCE(inverter_name, ''),"
+    " COALESCE(to_char(ts, 'YYYY-MM-DD HH24:MI:SS'), ''),"
+    " COALESCE(time_window, ''),"
+    " total_branch_cnt, neg_branch_cnt, zero_branch_cnt, fluct_branch_cnt,"
+    " total_neg_seconds, total_zero_seconds"
+    " FROM pv_circuit_ab%s"
+    " ORDER BY abnormal_date DESC, ts DESC, device_id ASC LIMIT $%d OFFSET $%d",
+    cwhere, cn + 1, cn + 2);
+
+  const char *svals[22];
+  int sn = 0;
+  for (int i = 0; i < cn; i++) svals[sn++] = cvals[i];
+  svals[sn++] = limbuf;
+  svals[sn++] = offbuf;
+
+  res = PQexecParams(s_conn, sel_sql, sn, NULL, svals, NULL, NULL, 0);
+  if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK) {
+    fprintf(stderr, "PG pv_circuit_ab query error: %s\n", PQerrorMessage(s_conn));
+    PQclear(res); pg_mutex_unlock(); return -1;
+  }
+
+  int n = PQntuples(res);
+  if (n > page_size) n = page_size;
+  for (int i = 0; i < n; i++) {
+    struct ds_pv_circuit_ab *r = &rows[i];
+    #define S(c,d,s) do { const char* _v=PQgetvalue(res,i,d); strncpy(r->c,_v?_v:"",s-1); r->c[s-1]='\0'; } while(0)
+    #define I(c,d) do { const char* _v=PQgetvalue(res,i,d); r->c=_v?atoi(_v):0; } while(0)
+    S(abnormal_date,0,16);
+    S(region_company_name,1,128);
+    S(station_name,2,128);
+    S(site_id,3,64);
+    S(device_id,4,64);
+    S(inverter_name,5,128);
+    S(ts,6,24);
+    S(time_window,7,32);
+    I(total_branch_cnt,8);
+    I(neg_branch_cnt,9);
+    I(zero_branch_cnt,10);
+    I(fluct_branch_cnt,11);
+    I(total_neg_seconds,12);
+    I(total_zero_seconds,13);
+    #undef S
+    #undef I
+  }
+  PQclear(res);
+  pg_mutex_unlock();
+  return n;
+}
+
+// 对应 data_source.h 的通用入口（SQLite/CSV 模式返回 -1）
+int ds_get_pv_circuit_ab_page(int page, int page_size,
+                              unsigned long long *total_out,
+                              struct ds_pv_circuit_ab *rows, int max_rows,
+                              const char *date,
+                              const char *region,
+                              const char *station_name,
+                              const char *device_id,
+                              const char *keyword) {
+  return pg_get_pv_circuit_ab_page(page, page_size, total_out, rows, max_rows,
+                                   date, region, station_name, device_id, keyword);
 }
 
 const struct ds_driver pg_driver = {

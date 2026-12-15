@@ -85,8 +85,8 @@ function Header({logout, user, setShowSidebar, showSidebar, theme, toggleTheme})
 function Sidebar({url, show, alarmUnread, videoEnabled}) {
   const NavLink = ({title, icon, href, url, badge}) => html`
   <div>
-    <a href="#${href}" class="${href == url ? 'bg-slate-50 text-blue-600 group ind-navlink ind-navlink-active' : 'text-gray-700 hover:text-blue-600 hover:bg-gray-50 group ind-navlink'} flex gap-x-3 rounded-md p-2 text-sm leading-6 font-semibold relative">
-      <${icon} class="w-6 h-6"/>
+    <a href="#${href}" class="${href == url ? 'bg-slate-50 text-blue-600 group ind-navlink ind-navlink-active' : 'text-gray-700 hover:text-blue-600 hover:bg-gray-50 group ind-navlink'} flex gap-x-2 rounded-md px-1 py-2 text-sm leading-6 font-semibold relative whitespace-nowrap">
+      <${icon} class="w-6 h-6 shrink-0"/>
       ${title}
       ${badge > 0 && html`<span class="absolute right-2 top-1/2 -translate-y-1/2 min-w-[1.35rem] px-1 py-0.5 rounded-full bg-red-500 text-white text-xs font-bold text-center leading-4">${badge > 99 ? '99+' : badge}<//>`}
     <///>
@@ -104,9 +104,10 @@ function Sidebar({url, show, alarmUnread, videoEnabled}) {
     <div class="flex flex-1 flex-col gap-y-1">
       ${videoEnabled && html`<${NavLink} title="视频设备" icon=${Icons.camera} href="/events" url=${url} />`}
       <${NavLink} title="风机告警" icon=${Icons.exclamationTriangle} href="/alarms" url=${url} badge=${url === '/alarms' ? 0 : alarmUnread} />
+      <${NavLink} title="光伏电流异常" icon=${Icons.bolt} href="/pv-circuit-ab" url=${url} />
       <a href="bigscreen.html" target="_blank" rel="noopener" title="在新窗口打开大屏"
-         class="text-gray-700 hover:text-blue-600 hover:bg-gray-50 group ind-navlink flex gap-x-3 rounded-md p-2 text-sm leading-6 font-semibold">
-        <${Icons.desktop} class="w-6 h-6"/>
+         class="text-gray-700 hover:text-blue-600 hover:bg-gray-50 group ind-navlink flex gap-x-2 rounded-md px-1 py-2 text-sm leading-6 font-semibold whitespace-nowrap">
+        <${Icons.desktop} class="w-6 h-6 shrink-0"/>
         大屏
       </a>
     <//>
@@ -1428,6 +1429,197 @@ function Alarms({items, wsOk, alarmRx, authLost, onReauth, alarmEventAll}) {
   <//>`;
 };
 
+// ---- 光伏电流异常分页查询页（数据来自 /api/pv-circuit-ab/get，纯定时写入，无 WS） ----
+const PV_AB_PAGE_SIZE = 50;
+function PvCircuitAb({}) {
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [keyword, setKeyword] = useState('');
+  const [dateFilter, setDateFilter] = useState(() => localDateStr());
+  // 首次进入先探测"最新有数据的日期"再查询：默认取今天时，如果当天还没跑
+  // pv_to_excel.py，页面会显示"共 0 条/无数据"，容易被误认为接口没数据。
+  const [dateReady, setDateReady] = useState(false);
+  // 探测得到的最新数据日期，作为"默认值"：它本身不算用户筛选，
+  // 否则「清除筛选」会在刚进入页面时就出现。
+  const [defaultDate, setDefaultDate] = useState('');
+  const [regionFilter, setRegionFilter] = useState('');
+  const [stationFilter, setStationFilter] = useState('');
+  const [deviceFilter, setDeviceFilter] = useState('');
+  const [refreshTick, setRefreshTick] = useState(0);
+  const querySeqRef = useRef(0);    // 查询序号：丢弃过期响应（见下方主查询 effect）
+
+  const kw = keyword.trim();
+  const dateF = dateFilter.trim();
+  const regionF = regionFilter.trim();
+  const stationF = stationFilter.trim();
+  const deviceF = deviceFilter.trim();
+
+  useEffect(() => {
+    let alive = true;
+    fetchWithTimeout(`api/pv-circuit-ab/get?page=1&pageSize=1&t=${Date.now()}`,
+      { method: 'GET', cache: 'no-cache', credentials: 'include' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (!alive) return;
+        const items = (d && d.items) || [];
+        // 服务端按 abnormal_date DESC 排序，首行即最新有数据的日期
+        const latest = items.length ? String(items[0].abnormal_date || '') : '';
+        if (latest && latest !== dateFilter) {
+          setDateFilter(latest);
+          setDefaultDate(latest);
+        }
+        setDateReady(true);
+      })
+      .catch(() => { if (alive) setDateReady(true); });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!dateReady) return;           // 等默认日期确定后再查，避免闪一次空结果
+    // 请求序号守卫：快速切日期/连点刷新时多个请求同时在途，先发出的旧响应
+    // 可能后到；若不丢弃就会覆盖新结果（表格闪回旧数据甚至 0 条）。
+    // 只有持有最新序号的响应才允许写 state。
+    const seq = ++querySeqRef.current;
+    const q = [`page=${page}`, `pageSize=${PV_AB_PAGE_SIZE}`];
+    if (dateF)      q.push(`date=${encodeURIComponent(dateF)}`);
+    if (regionF)    q.push(`region=${encodeURIComponent(regionF)}`);
+    if (stationF)   q.push(`stationName=${encodeURIComponent(stationF)}`);
+    if (deviceF)    q.push(`deviceId=${encodeURIComponent(deviceF)}`);
+    if (kw)         q.push(`keyword=${encodeURIComponent(kw)}`);
+    setLoading(true);
+    setError('');
+    fetchWithTimeout(`api/pv-circuit-ab/get?${q.join('&')}&t=${Date.now()}`,
+      { method: 'GET', cache: 'no-cache', credentials: 'include' })
+      .then(r => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then(data => {
+        if (seq !== querySeqRef.current) return;   // 过期响应：丢弃
+        setRows(data.items || []);
+        setTotal(Number(data.total) || 0);
+      })
+      .catch(e => {
+        if (seq !== querySeqRef.current) return;   // 过期请求的失败同样丢弃
+        setError(e.message || '请求失败');
+        setRows([]);
+        setTotal(0);
+      })
+      .finally(() => {
+        if (seq === querySeqRef.current) setLoading(false);
+      });
+  }, [page, dateF, regionF, stationF, deviceF, kw, refreshTick, dateReady]);
+
+  const dateOnChange = v => { setDateFilter(v); setPage(1); };
+  const doRefresh = () => { setPage(1); setRefreshTick(t => t + 1); };
+  const clearFilters = () => {
+    setKeyword(''); setDateFilter(defaultDate || localDateStr());
+    setRegionFilter(''); setStationFilter(''); setDeviceFilter('');
+    setPage(1); setRefreshTick(t => t + 1);
+  };
+
+  // 默认日期是自动填的，不算用户筛选（否则首屏就显示「清除筛选」）
+  const hasFilter = (dateF !== '' && dateF !== defaultDate) ||
+    kw !== '' || regionF !== '' || stationF !== '' || deviceF !== '';
+
+  return html`
+  <div class="flex-1 min-h-0 flex flex-col p-2">
+    <div class="ind-panel flex-1 min-h-0 flex flex-col">
+    <div class="ind-titlebar">
+      <span class="text-lg font-bold text-slate-700 ind-text">光伏电流异常</span>
+      <span class="text-sm ind-dim">共 ${total} 条</span>
+      ${loading && html`<span class="text-sm text-slate-400">加载中...</span>`}
+    <//>
+    <div class="alarm-filterbar">
+      <span class="alarm-filter-label">日期</span>
+      <input type="date" class="alarm-filter-select"
+             value=${dateF} onchange=${ev => dateOnChange(ev.target.value)} />
+      <span class="alarm-filter-label">公司</span>
+      <input class="alarm-filter-select" type="text"
+             placeholder="精确匹配"
+             value=${regionF}
+             oninput=${ev => setRegionFilter(ev.target.value)}
+             onkeydown=${ev => { if (ev.key === 'Enter') { setPage(1); setRefreshTick(t => t + 1); } }} />
+      <span class="alarm-filter-label">场站</span>
+      <input class="alarm-filter-select" type="text"
+             placeholder="精确匹配"
+             value=${stationF}
+             oninput=${ev => setStationFilter(ev.target.value)}
+             onkeydown=${ev => { if (ev.key === 'Enter') { setPage(1); setRefreshTick(t => t + 1); } }} />
+      <span class="alarm-filter-label">逆变器ID</span>
+      <input class="alarm-filter-select" type="text"
+             placeholder="精确匹配"
+             value=${deviceF}
+             oninput=${ev => setDeviceFilter(ev.target.value)}
+             onkeydown=${ev => { if (ev.key === 'Enter') { setPage(1); setRefreshTick(t => t + 1); } }} />
+      <span class="alarm-filter-label">关键字</span>
+      <input class="alarm-filter-select alarm-search-input" type="text"
+             placeholder="场站/逆变器名/ID 模糊"
+             value=${kw}
+             oninput=${ev => setKeyword(ev.target.value)}
+             onkeydown=${ev => { if (ev.key === 'Enter') { setPage(1); setRefreshTick(t => t + 1); } }} />
+      ${hasFilter && html`<button type="button" class="alarm-filter-clear" onclick=${clearFilters}>清除筛选<//>`}
+      <button type="button" class="alarm-filter-clear" onclick=${doRefresh} title="重新查询"
+              style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;">
+        <${Icons.refresh} class="w-4 h-4"/>刷新
+      <//>
+    <//>
+    ${error ? html`<div class="alarm-new-banner" style="cursor:default;background:#fef2f2;color:#b91c1c;">${error}<//>` :
+      rows.length === 0 && !loading
+        ? html`<div class="flex-1 flex items-center justify-center text-gray-500 text-sm">无数据</div>`
+        : html`
+    <div class="flex-1 min-h-0 overflow-auto scrollbar-force bg-white ind-lightbox ind-darktable">
+      <table class="border-separate border-spacing-0 bg-white ind-darktable" style="table-layout:fixed;width:100%;">
+        <thead>
+          <tr>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-left text-sm font-semibold text-slate-900" style="width:110px;">日期</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-left text-sm font-semibold text-slate-900" style="width:120px;">公司</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-left text-sm font-semibold text-slate-900" style="width:280px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">场站</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-left text-sm font-semibold text-slate-900" style="width:220px;">逆变器</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-1 text-left text-sm font-semibold text-slate-900" style="width:122px;">时间</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-1 text-left text-sm font-semibold text-slate-900" style="width:84px;">窗口</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-right text-sm font-semibold text-slate-900" style="width:90px;">支路总数</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-right text-sm font-semibold text-slate-900" style="width:100px;">负电流支路</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-right text-sm font-semibold text-slate-900" style="width:100px;">零电流支路</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-right text-sm font-semibold text-slate-900" style="width:100px;">波动支路</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-right text-sm font-semibold text-slate-900" style="width:100px;">负电流次数</th>
+            <th scope="col" class="sticky top-0 z-10 border-b border-slate-300 bg-white bg-opacity-75 ind-dark-th py-1.5 px-4 text-right text-sm font-semibold text-slate-900" style="width:100px;">零电流次数</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows.map(r => html`
+          <tr class="hover:bg-slate-50 ind-dark-row alarm-row">
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-slate-600 whitespace-nowrap">${r.abnormal_date || ''}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-slate-600 whitespace-nowrap">${r.region_company_name || ''}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-slate-600 whitespace-nowrap overflow-hidden text-ellipsis" style="max-width:280px;text-overflow:ellipsis;" title=${r.station_name || ''}>${r.station_name || ''}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-slate-600 whitespace-nowrap overflow-hidden text-ellipsis" style="max-width:220px;text-overflow:ellipsis;" title=${(r.inverter_name || '') + (r.device_id && r.device_id !== r.inverter_name ? ` (${r.device_id})` : '')}>
+              ${r.inverter_name || ''}
+              ${r.device_id && r.device_id !== r.inverter_name
+                ? html`<span class="text-slate-400 text-xs">(${r.device_id})</span>` : ''}
+            </td>
+            <td class="border-b border-slate-200 py-1.5 px-1 text-xs text-slate-600 whitespace-nowrap">${r.ts || ''}</td>
+            <td class="border-b border-slate-200 py-1.5 px-1 text-xs text-slate-600 whitespace-nowrap">${r.time_window || ''}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-slate-600 text-right whitespace-nowrap">${r.total_branch_cnt ?? 0}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-right whitespace-nowrap ${r.neg_branch_cnt > 0 ? 'text-red-600 font-bold' : 'text-slate-400'}">${r.neg_branch_cnt ?? 0}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-right whitespace-nowrap ${r.zero_branch_cnt > 0 ? 'text-amber-600 font-bold' : 'text-slate-400'}">${r.zero_branch_cnt ?? 0}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-right whitespace-nowrap ${r.fluct_branch_cnt > 0 ? 'text-purple-600 font-bold' : 'text-slate-400'}">${r.fluct_branch_cnt ?? 0}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-slate-600 text-right whitespace-nowrap">${r.total_neg_seconds ?? 0}</td>
+            <td class="border-b border-slate-200 py-1.5 px-4 text-sm text-slate-600 text-right whitespace-nowrap">${r.total_zero_seconds ?? 0}</td>
+          </tr>`)}
+        </tbody>
+      </table>
+    </div>`}
+    ${total > PV_AB_PAGE_SIZE && html`
+      <${Pagination} currentPage=${page} setPageFn=${setPage} totalItems=${total} itemsPerPage=${PV_AB_PAGE_SIZE} />
+    `}
+    <//>
+  <//>
+  `;
+};
+
 const App = function({}) {
   const [loading, setLoading] = useState(true);
   const [url, setUrl] = useState('/');
@@ -1545,11 +1737,13 @@ const App = function({}) {
   <${Sidebar} url=${url} show=${showSidebar} alarmUnread=${alarmUnread} videoEnabled=${videoEnabled} />
   <${Header} logout=${logout} user=${user} showSidebar=${showSidebar} setShowSidebar=${setShowSidebar} theme=${theme} toggleTheme=${toggleTheme} />
   <div class="flex-1 min-h-0 ${showSidebar && 'pl-40'} transition-all duration-300 transform flex flex-col">
-    ${url === '/alarms'
-      ? html`<${Alarms} items=${alarmItems} wsOk=${alarmWsOk} alarmRx=${alarmRx} authLost=${alarmAuthLost} onReauth=${logout} alarmEventAll=${alarmEventAll} />`
-      : (videoEnabled
-          ? html`<${Events} />`
-          : html`<div class="flex-1 flex items-center justify-center text-slate-400 text-lg">视频设备功能未启用</div>`)}
+    ${url === '/pv-circuit-ab'
+      ? html`<${PvCircuitAb} />`
+      : url === '/alarms'
+        ? html`<${Alarms} items=${alarmItems} wsOk=${alarmWsOk} alarmRx=${alarmRx} authLost=${alarmAuthLost} onReauth=${logout} alarmEventAll=${alarmEventAll} />`
+        : (videoEnabled
+            ? html`<${Events} />`
+            : html`<div class="flex-1 flex items-center justify-center text-slate-400 text-lg">视频设备功能未启用</div>`)}
   <//>
 <//>`;
 };
