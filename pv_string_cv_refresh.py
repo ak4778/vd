@@ -35,7 +35,7 @@
   python pv_string_cv_refresh.py 2026-11-12 --export-csv --start 10 --end 11   # 只导出 10:00-11:00
   python pv_string_cv_refresh.py 2026-11-12 --export-b-csv   # 查询B 汇总 -> pv_queryB_20261112.csv，不改库
   python pv_string_cv_refresh.py 2026-11-12 --export-b-csv "D:/data/b.csv"     # 指定输出路径
-  python pv_string_cv_refresh.py 2026-11-12 --export-c-csv   # 查询C 报警次数统计 -> pv_queryC_20261112.csv
+  python pv_string_cv_refresh.py 2026-11-12 --export-c-csv   # 查询C 报警次数统计 -> 光伏偏差率统计_20261112.csv
   注：--export-csv / --export-b-csv / --export-c-csv 三者互斥；导出 CSV 均为 UTF-8 BOM，Excel 可直接打开。
 """
 import argparse
@@ -513,11 +513,16 @@ def build_query_b_detail_sql(day):
 
 def export_query_b_csv(cur, day, path):
     """按查询B 导出 CSV（UTF-8 BOM），返回数据行数。"""
+    # PG12 下 planner 可能把 base⟕hr⟕blkdev 连接估成 1 行而选 Nested Loop + Join Filter
+    # （内层 Aggregate/WindowAgg 随外层每行整体重算，O(N×M) 卡死数十分钟）；
+    # 会话级禁用 NestLoop 强制 Hash/Merge Join，几秒即可完成。
+    cur.execute('SET enable_nestloop = off')
     with open(path, 'wb') as f:
         f.write(codecs.BOM_UTF8)
         cur.copy_expert(
             'COPY (' + build_query_b_detail_sql(day) + ') '
             "TO STDOUT WITH (FORMAT csv, HEADER true)", f)
+    cur.execute('RESET enable_nestloop')
     with open(path, 'rb') as f:
         return sum(1 for _ in f) - 1
 
@@ -610,11 +615,14 @@ def build_query_c_sql(day):
 
 def export_query_c_csv(cur, day, path):
     """按查询C 导出 CSV（UTF-8 BOM），返回数据行数。"""
+    # 同查询B：禁用 NestLoop，避免 base⟕hr⟕blkdev 的 O(N×M) 重算计划（见上）
+    cur.execute('SET enable_nestloop = off')
     with open(path, 'wb') as f:
         f.write(codecs.BOM_UTF8)
         cur.copy_expert(
             'COPY (' + build_query_c_sql(day) + ') '
             "TO STDOUT WITH (FORMAT csv, HEADER true)", f)
+    cur.execute('RESET enable_nestloop')
     with open(path, 'rb') as f:
         return sum(1 for _ in f) - 1
 
@@ -665,7 +673,7 @@ def main():
     t_all = time.time()
     try:
         if args.export_c_csv is not None:
-            default_name = f'pv_queryC_{day.replace("-", "")}.csv'
+            default_name = f'光伏偏差率统计_{day.replace("-", "")}.csv'
             out = os.path.abspath(args.export_c_csv or os.path.join(BASE_DIR, default_name))
             print(f'导出查询C 报警次数统计 {day} [4个1小时窗口] -> {out}', flush=True)
             n = export_query_c_csv(cur, day, out)
