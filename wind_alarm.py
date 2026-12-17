@@ -100,7 +100,7 @@ def make_tag(wid, pc):
 
 OUTPUT_DIR = r"."
 ALARM_CSV = os.path.join(OUTPUT_DIR, "alarm_temgende.csv")
-EXCEED_CSV = os.path.join(OUTPUT_DIR, "fjmjsj_temgende_exceed.csv")  # 超温原始数据文件(>85/<=-50/>=850)
+EXCEED_CSV = os.path.join(OUTPUT_DIR, "fjmjsj_temgende_exceed.csv")  # 越限原始点留档(恒0/>=850/超高温90/130/<=-40)
 
 POLL_INTERVAL = 30        # 主循环轮询周期（秒）
 FETCH_LOOKBACK = 90       # 每轮拉取最近多少秒（重叠窗口，防延迟/漏点）
