@@ -103,7 +103,7 @@ function Sidebar({url, show, alarmUnread, videoEnabled}) {
     <//>
     <div class="flex flex-1 flex-col gap-y-1">
       ${videoEnabled && html`<${NavLink} title="视频设备" icon=${Icons.camera} href="/events" url=${url} />`}
-      <${NavLink} title="风机告警" icon=${Icons.exclamationTriangle} href="/alarms" url=${url} badge=${url === '/alarms' ? 0 : alarmUnread} />
+      <${NavLink} title="风机告警" icon=${Icons.exclamationTriangle} href="/wind-alarms" url=${url} badge=${url === '/wind-alarms' ? 0 : alarmUnread} />
       <${NavLink} title="光伏电流异常" icon=${Icons.bolt} href="/pv-circuit-ab" url=${url} />
       <a href="bigscreen.html" target="_blank" rel="noopener" title="在新窗口打开大屏"
          class="text-gray-700 hover:text-blue-600 hover:bg-gray-50 group ind-navlink flex gap-x-2 rounded-md px-1 py-2 text-sm leading-6 font-semibold whitespace-nowrap">
@@ -1627,7 +1627,7 @@ const App = function({}) {
   const [showSidebar, setShowSidebar] = useState(true);
   const [videoEnabled, setVideoEnabled] = useState(true);  // 视频设备总开关（来自登录响应）
   const [alarmEventAll, setAlarmEventAll] = useState(true); // 告警事件范围：true=ALARM+RECOVER, false=仅ALARM
-  // 告警推送状态：items 新->旧，unread 仅统计非 /alarms 页收到的新 ALARM 事件
+  // 告警推送状态：items 新->旧，unread 仅统计非 /wind-alarms 页收到的新 ALARM 事件
   const [alarmItems, setAlarmItems] = useState([]);
   const [alarmUnread, setAlarmUnread] = useState(0);
   const [alarmWsOk, setAlarmWsOk] = useState(false);
@@ -1652,7 +1652,7 @@ const App = function({}) {
       .then(r => { setUser(r.user); setVideoEnabled(r.videoEnabled !== false); setAlarmEventAll(r.alarmEventAll !== false); })
       .finally(r => setLoading(false));
 
-  // hash 路由：#/events / #/alarms（Sidebar NavLink 的 href 即锚点）
+  // hash 路由：#/events / #/wind-alarms（Sidebar NavLink 的 href 即锚点）
   useEffect(() => {
     const onHash = () => setUrl(location.hash.slice(1) || '/');
     window.addEventListener('hashchange', onHash);
@@ -1662,7 +1662,7 @@ const App = function({}) {
 
   // 进入告警页清零未读徽标
   useEffect(() => {
-    if (url === '/alarms') setAlarmUnread(0);
+    if (url === '/wind-alarms') setAlarmUnread(0);
   }, [url]);
 
   // 告警 WS：登录后建连；断线按指数退避重连（2s→30s）；连续失败 3 次时
@@ -1694,7 +1694,7 @@ const App = function({}) {
           if (fresh.length === 0) return;
           setAlarmItems(prev => [...fresh].reverse().concat(prev).slice(0, ALARM_CAP));
           setAlarmRx(c => c + fresh.length);
-          if (urlRef.current !== '/alarms') {
+          if (urlRef.current !== '/wind-alarms') {
             const n = fresh.filter(x => x.event === 'ALARM').length;
             if (n > 0) setAlarmUnread(u => u + n);
           }
@@ -1739,7 +1739,7 @@ const App = function({}) {
   <div class="flex-1 min-h-0 ${showSidebar && 'pl-40'} transition-all duration-300 transform flex flex-col">
     ${url === '/pv-circuit-ab'
       ? html`<${PvCircuitAb} />`
-      : url === '/alarms'
+      : url === '/wind-alarms'
         ? html`<${Alarms} items=${alarmItems} wsOk=${alarmWsOk} alarmRx=${alarmRx} authLost=${alarmAuthLost} onReauth=${logout} alarmEventAll=${alarmEventAll} />`
         : (videoEnabled
             ? html`<${Events} />`
