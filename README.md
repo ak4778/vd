@@ -52,7 +52,9 @@ npm install
 
 # 2. 编译 Tailwind CSS（如果首次或前端改动）
 npx tailwindcss build web_root/tailwind.css -o web_root/dist/tailwind.css
-
+# 构建 Tailwind CSS（dist/tailwind.css 缺失或前端类名有改动时）
+npm run build:css
+npm run watch:css         # 开发期改样式自动重建，省去手动 build:css
 # 3. 编译后端 C 代码
 make
 
